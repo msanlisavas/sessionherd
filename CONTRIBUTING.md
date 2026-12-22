@@ -1,0 +1,66 @@
+# Contributing
+
+Thanks for helping. For anything larger than a small fix, please open an issue first.
+
+## Build and test
+
+You need [Rust](https://rustup.rs) 1.85 or newer.
+
+```
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+The tests never start the real Claude Code. `tests/sessions.rs` runs the real `sherd` against `examples/fake-claude.rs`, in a temporary home folder.
+
+To try a build without touching your own setup, point it at another folder: set `SESSIONHERD_HOME`, and set `CLAUDE_CONFIG_DIR` before `sherd install`.
+
+## What matters here
+
+1. **Never lose or repeat work.** An open question, a running command or a conversation must survive whatever sessionherd does.
+2. **`claude` must always start**, even when sessionherd is broken.
+3. **Stay small.** No daemon, and no new dependency without a good reason.
+4. **Say what is happening.** If a command skips or delays something, it tells the user why.
+
+## Why it works this way
+
+These were found out by trying. Please do not undo them without checking again.
+
+- **Sessions with an open question are never relaunched.** The question does not come back with `--resume`.
+- **The last model, effort and permission mode are always passed on.** `--resume` alone returns to the defaults.
+- **The whole process tree is stopped.** If only `claude` ends, its running command goes on and the relaunched session runs it a second time.
+- **A message is a relaunch with the text as prompt.** Text returned from a `Stop` hook is shown as a hook problem and not acted on.
+- **Busy sessions wait** until they are idle and nobody has typed for two minutes, because text typed but not sent is lost and cannot be seen from outside.
+- **Closing the window is not finishing.** Only leaving from the prompt (`/exit`, Ctrl+C, Ctrl+D) ends a session for good.
+- **Claude Code's files in `~/.claude/sessions` are only a hint.** They are undocumented. Hooks are the main source.
+- **A project's `.sessionherd.md` can only tighten the deputy's rules,** because a cloned repository could carry one.
+
+## Where things are
+
+| File | Responsibility |
+|---|---|
+| `src/paths.rs` | State folder (`SESSIONHERD_HOME`), Claude folder, atomic JSON files |
+| `src/record.rs` | Tab record, locked updates, derived state (working, waiting, idle, background, cut, finished) |
+| `src/flags.rs` | Claude arguments: managed or pass-through, relaunch arguments |
+| `src/sys.rs` | Process identity, tree kill, terminal modes, user idle time |
+| `src/wrapper.rs` | `run` and `resume`: child process, command files, relaunch, notifications |
+| `src/hook.rs` | Hook events to record updates; holds questions in away mode |
+| `src/bulk.rs` | `model`, `effort`, `restart`, `send`, `apply` |
+| `src/terminal.rs` | Opening tabs per terminal program |
+| `src/ui.rs` | Interactive screen: rows, keys and actions |
+| `src/view.rs` | What the screen looks like |
+| `src/deputy.rs`, `src/mcp.rs` | Away mode, report, MCP tools for the deputy |
+| `src/install.rs` | Settings hooks, shell functions, login start, uninstall, doctor |
+| `src/claude.rs` | Finding claude, its live status files, reading conversations |
+| `src/closed.rs` | Closed conversations, read from Claude Code's own files |
+| `src/repos.rs` | Finding repositories and starting sessions in them |
+| `src/cmd.rs` | Macros for cmd.exe |
+| `src/statusline.rs` | The two lines under the prompt |
+| `src/notify.rs` | Desktop notifications |
+
+## Pull requests
+
+- Add a test that fails without your change.
+- Say which systems you tried it on, and with which Claude Code version.
+- Add a line to `CHANGELOG.md` under "Unreleased".

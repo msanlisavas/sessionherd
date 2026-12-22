@@ -1,0 +1,49 @@
+name: Release
+on:
+  push: { tags: ["v*"] }
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults: { run: { shell: bash } }
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: |
+          mkdir dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/sherd.exe" README.md LICENSE dist/
+            (cd dist && 7z a "../sherd-$TARGET.zip" .)
+          else
+            cp "target/$TARGET/release/sherd" README.md LICENSE dist/
+            tar -C dist -czf "sherd-$TARGET.tar.gz" .
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sherd-${{ matrix.target }}
+          path: sherd-${{ matrix.target }}.*
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { merge-multiple: true }
+      - run: sha256sum sherd-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" sherd-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

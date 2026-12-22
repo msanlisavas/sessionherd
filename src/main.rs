@@ -1,0 +1,190 @@
+//! sherd: restore, watch, change and answer many Claude Code sessions.
+mod bulk;
+mod claude;
+mod closed;
+mod cmd;
+mod deputy;
+mod flags;
+mod hook;
+mod install;
+mod mcp;
+mod notify;
+mod paths;
+mod record;
+mod repos;
+mod statusline;
+mod sys;
+mod terminal;
+mod ui;
+mod view;
+mod wrapper;
+
+use wrapper::Command;
+
+const HELP: &str = "sherd: a session manager for Claude Code
+
+Usage: sherd [command]
+
+  (nothing)                    Screen with all sessions, and keys for most of what is below
+  status [--json]              The same as text
+  restore [names]              Open cut sessions again, each in its own tab; with a name, closed ones too
+      --all                      also those that were done
+      --continue                 tell them to continue where they were cut
+
+  new <repo>                   Start a session in a repository, found by part of its name, or in a folder
+      --last                     go on with its last conversation instead
+
+  model <model> [names]        Change the model
+  effort <level> [names]       Change the effort level
+  restart [names]              Relaunch, for example after a Claude Code update
+  send <text> [names]          Send the same message
+      --force                    also end background commands and scheduled wakeups
+      --yes                      do not ask
+  apply [names]                Do what is queued now, without waiting for a quiet keyboard
+
+  away [rules.md] [--model m]  This terminal answers for you while you are away
+  back                         End away mode and show what was answered
+
+  install [--at-login]         Set up hooks, the claude shell function, /sherd and the status line
+      --statusline               also replace a status line of your own (uninstall brings it back)
+  uninstall                    Remove them
+  doctor                       Check the setup
+
+Names are session names or folder names. Without names a command means all sessions.";
+
+/// Splits arguments into known flags and the rest. Unknown flags are an error, not a name.
+struct Args {
+    rest: Vec<String>,
+    given: Vec<String>,
+}
+
+impl Args {
+    fn parse(args: &[String], known: &[&str]) -> Result<Args, String> {
+        let mut out = Args { rest: Vec::new(), given: Vec::new() };
+        let mut only_text = false;
+        for a in args {
+            if only_text || !a.starts_with("--") {
+                out.rest.push(a.clone());
+            } else if a == "--" {
+                only_text = true;
+            } else if known.contains(&a.as_str()) {
+                out.given.push(a.clone());
+            } else {
+                return Err(format!("unknown option {a}"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.given.iter().any(|g| g == flag)
+    }
+
+    /// Takes the first word, which the command cannot do without.
+    fn first(&mut self, what: &str) -> Result<String, String> {
+        if self.rest.first().is_none_or(|v| v.trim().is_empty()) {
+            return Err(format!("{what} is missing"));
+        }
+        Ok(self.rest.remove(0))
+    }
+}
+
+fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
+    let bulk = |build: fn(String) -> Command, what: &str| -> Result<i32, String> {
+        let mut a = Args::parse(args, &["--force", "--yes"])?;
+        let mut c = build(if what.is_empty() { String::new() } else { a.first(what)? });
+        c.force = a.has("--force");
+        Ok(bulk::send(&a.rest, c, a.has("--yes")))
+    };
+    match command {
+        "status" | "ls" => Ok(bulk::status(Args::parse(args, &["--json"])?.has("--json"))),
+        "restore" => {
+            let a = Args::parse(args, &["--all", "--continue"])?;
+            Ok(bulk::restore(&a.rest, a.has("--all"), a.has("--continue")))
+        }
+        "new" => {
+            let mut a = Args::parse(args, &["--last"])?;
+            let repo = a.first("the repository")?;
+            match a.rest.first() {
+                Some(more) => Err(format!("one repository at a time, not also {more}")),
+                None => Ok(repos::open(&repo, a.has("--last"))),
+            }
+        }
+        "model" => bulk(|v| Command { model: Some(v), ..Default::default() }, "the model"),
+        "effort" => bulk(|v| Command { effort: Some(v), ..Default::default() }, "the effort level"),
+        "send" => bulk(|v| Command { message: Some(v), ..Default::default() }, "the message"),
+        "restart" | "refresh" => bulk(|_| Command::default(), ""),
+        "apply" => Ok(bulk::apply(&Args::parse(args, &[])?.rest)),
+        "away" => {
+            let mut args = args.to_vec();
+            let mut model = None;
+            if let Some(i) = args.iter().position(|a| a == "--model") {
+                args.remove(i);
+                if i >= args.len() {
+                    return Err("the model is missing".into());
+                }
+                model = Some(args.remove(i));
+            }
+            let a = Args::parse(&args, &[])?;
+            Ok(deputy::away(a.rest.first().map(String::as_str), model.as_deref()))
+        }
+        "back" => Ok(deputy::back()),
+        "install" => {
+            let a = Args::parse(args, &["--at-login", "--statusline"])?;
+            Ok(install::install(a.has("--at-login"), a.has("--statusline")))
+        }
+        "uninstall" => Ok(install::uninstall()),
+        "doctor" => Ok(install::doctor()),
+        "resume" => {
+            let mut a = Args::parse(args, &["--continue"])?;
+            let tab = a.first("the session")?;
+            Ok(wrapper::resume(&tab, a.has("--continue")))
+        }
+        // The list at login is only worth a window when something was cut.
+        "at-login" if record::cut().iter().any(|r| r.unfinished()) => Ok(ui::run()),
+        "at-login" => Ok(0),
+        "help" | "--help" | "-h" => {
+            println!("{HELP}");
+            Ok(0)
+        }
+        "version" | "--version" | "-V" => {
+            println!("sherd {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        _ => Err(format!("unknown command {command}")),
+    }
+}
+
+fn main() {
+    // `sherd status | head` closes the pipe early: nobody is reading any more, which is no crash.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<String>().is_some_and(|m| m.starts_with("failed printing to stdout"))
+        {
+            std::process::exit(0);
+        }
+        report(info);
+    }));
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    let code = match args.split_first() {
+        None => ui::run(),
+        Some((c, _)) if c == "hook" => {
+            hook::run();
+            0
+        }
+        Some((c, rest)) if c == "run" => wrapper::run(rest),
+        Some((c, _)) if c == "statusline" => {
+            statusline::run();
+            0
+        }
+        Some((c, _)) if c == "mcp" => {
+            mcp::serve();
+            0
+        }
+        Some((c, rest)) => dispatch(c, rest).unwrap_or_else(|error| {
+            eprintln!("sherd: {error}. See sherd help");
+            2
+        }),
+    };
+    std::process::exit(code);
+}

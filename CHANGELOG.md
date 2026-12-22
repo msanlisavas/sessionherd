@@ -1,0 +1,18 @@
+# Changelog
+
+This project follows [Semantic Versioning](https://semver.org).
+
+## 0.1.0 - 2026-12-22
+
+First version.
+
+- Restore cut sessions, each in its own tab, with model, effort, flags and permission mode
+- Recently closed conversations open again from the same list, even if they never ran through sherd
+- Find a repository by typing and start a session there
+- Screen that needs only the arrows and Enter and says what they do, text status, desktop notifications
+- Status line with context, git, limits and the sessions that need you
+- `/sherd` inside Claude Code: ask in plain words
+- The first `claude` after a cut offers to bring the sessions back
+- Change model or effort, restart, or message many sessions at once
+- Deputy that answers or holds questions while you are away
+- Windows and Linux; macOS experimental

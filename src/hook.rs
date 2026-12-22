@@ -1,0 +1,275 @@
+//! `sherd hook`: Claude Code runs it on session events. It never fails the session.
+use crate::{
+    claude, deputy,
+    paths::{now_ms, tail},
+    record::{self, Record, Status},
+};
+use serde_json::{json, Value};
+use std::io::Read;
+
+/// Set for claude by the wrapper. Sessions without it are not ours.
+pub const TAB_VAR: &str = "SESSIONHERD_TAB";
+
+pub fn run() {
+    let Ok(tab) = std::env::var(TAB_VAR) else {
+        return;
+    };
+    let mut text = String::new();
+    if std::io::stdin().read_to_string(&mut text).is_err() {
+        return;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    let mut ours = false;
+    let Some(record) = record::update(&tab, |r| {
+        ours = apply(r, &event);
+        ours
+    }) else {
+        return;
+    };
+    if ours && !record.deputy {
+        if let Some(answer) = deputy::on_event(&record, &event) {
+            println!("{answer}");
+        }
+    }
+}
+
+fn field(event: &Value, name: &str) -> String {
+    event[name].as_str().unwrap_or_default().to_string()
+}
+
+/// Updates the record. False when the event belongs to another session, such as a `claude -p`
+/// that this session started and that inherited the variable.
+pub fn apply(r: &mut Record, event: &Value) -> bool {
+    let id = field(event, "session_id");
+    let name = field(event, "hook_event_name");
+    if id.is_empty() {
+        return false;
+    }
+    if id != r.session_id {
+        let takes_over = name == "SessionStart" && (r.session_id.is_empty() || r.switching);
+        if !takes_over {
+            return false;
+        }
+        r.prompted = event["source"] != "clear" && event["source"] != "startup";
+        r.session_id = id;
+        r.last_message.clear();
+        r.first_prompt.clear();
+        r.asking = false;
+        r.crons = 0;
+        r.left = None;
+    }
+    for (value, slot) in
+        [(field(event, "cwd"), &mut r.cwd), (field(event, "transcript_path"), &mut r.transcript)]
+    {
+        if !value.is_empty() && (name == "SessionStart" || slot.is_empty()) {
+            *slot = value;
+        }
+    }
+    if let Some(mode) = event["permission_mode"].as_str() {
+        r.permission_mode = Some(mode.to_string());
+    }
+    match name.as_str() {
+        "SessionStart" => {
+            r.switching = false;
+            r.ended = false;
+            if let Some(title) = event["session_title"].as_str() {
+                r.name = title.to_string();
+            }
+            if event["source"] != "compact" {
+                r.set_status(Status::Idle);
+            }
+        }
+        "UserPromptSubmit" => {
+            r.set_status(Status::Working);
+            r.prompted = true;
+            r.asking = false;
+            r.error = None;
+            r.left = None;
+            if r.first_prompt.is_empty() {
+                r.first_prompt = field(event, "prompt").chars().take(500).collect();
+            }
+            if !std::mem::take(&mut r.deputy_prompt) {
+                r.deputy_streak = 0;
+            }
+        }
+        "PreToolUse" | "PermissionRequest" => {
+            r.set_status(Status::Waiting);
+            r.question = Some(question(event));
+        }
+        "Stop" => {
+            let some = |key: &str| event[key].as_array().map_or(0, Vec::len);
+            r.crons = some("session_crons");
+            r.set_status(if some("background_tasks") > 0 { Status::Background } else { Status::Idle });
+            r.last_message = tail(&field(event, "last_assistant_message"), 4000);
+            r.asking = claude::asks(&r.last_message);
+        }
+        "StopFailure" => {
+            r.set_status(Status::Idle);
+            r.error = Some(field(event, "last_assistant_message")).filter(|m| !m.is_empty());
+        }
+        "PostModelSwitch" => {
+            // Keep an alias such as "opus" as typed, so a refresh picks up its newest version.
+            let source = field(event, "source");
+            if source != "auto" && source != "resume" {
+                // Null means the account's default model.
+                r.model = event["requested_model"].as_str().map(str::to_string);
+            }
+        }
+        "SessionEnd" => match event["reason"].as_str() {
+            Some("clear" | "resume") => r.switching = true,
+            Some("prompt_input_exit" | "logout") => r.ended = true,
+            // A closed window or a shutdown: the session was cut and stays restorable.
+            _ => {}
+        },
+        _ => {}
+    }
+    r.updated = now_ms();
+    true
+}
+
+/// One line that says what the session wants.
+pub fn question(event: &Value) -> String {
+    let input = &event["tool_input"];
+    if let Some(list) = input["questions"].as_array() {
+        let all: Vec<_> = list.iter().filter_map(|q| q["question"].as_str()).collect();
+        return all.join(" / ");
+    }
+    let tool = field(event, "tool_name");
+    if tool == "ExitPlanMode" {
+        return "Approve the plan?".into();
+    }
+    let detail = ["command", "file_path", "url", "description"]
+        .iter()
+        .find_map(|k| input[k].as_str())
+        .unwrap_or_default();
+    format!("Allow {tool}: {detail}").trim_end_matches([':', ' ']).chars().take(400).collect()
+}
+
+/// The answer to an AskUserQuestion call, as if the user had picked it.
+pub fn answered(input: &Value, answers: &Value) -> Value {
+    let mut input = input.clone();
+    input["answers"] = answers.clone();
+    json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": input}})
+}
+
+/// The answer to a permission prompt.
+pub fn permitted(input: &Value, allow: bool, reason: &str) -> Value {
+    let decision = if allow {
+        json!({"behavior": "allow", "updatedInput": input})
+    } else {
+        json!({"behavior": "deny", "message": reason})
+    };
+    json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(id: &str, name: &str, more: Value) -> Value {
+        let mut e = json!({"session_id": id, "hook_event_name": name, "cwd": "/w"});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    fn started() -> Record {
+        let mut r = Record { session_id: "a".into(), ..Default::default() };
+        assert!(apply(&mut r, &event("a", "SessionStart", json!({"source": "startup"}))));
+        assert!(apply(&mut r, &event("a", "UserPromptSubmit", json!({"prompt": "go"}))));
+        r
+    }
+
+    #[test]
+    fn a_nested_claude_does_not_touch_the_record() {
+        let mut r = started();
+        for e in [
+            event("b", "SessionStart", json!({"source": "startup"})),
+            event("b", "SessionStart", json!({"source": "resume"})),
+            event("b", "Stop", json!({"last_assistant_message": "x?"})),
+            event("b", "SessionEnd", json!({"reason": "prompt_input_exit"})),
+        ] {
+            assert!(!apply(&mut r, &e));
+        }
+        assert_eq!((r.session_id.as_str(), r.status, r.ended), ("a", Status::Working, false));
+    }
+
+    #[test]
+    fn clear_and_resume_move_the_tab_to_the_new_session() {
+        let mut r = started();
+        apply(&mut r, &event("a", "SessionEnd", json!({"reason": "clear"})));
+        assert!(!r.ended);
+        apply(&mut r, &event("b", "SessionStart", json!({"source": "clear"})));
+        assert_eq!((r.session_id.as_str(), r.prompted), ("b", false));
+        apply(&mut r, &event("b", "SessionEnd", json!({"reason": "resume"})));
+        apply(&mut r, &event("c", "SessionStart", json!({"source": "resume"})));
+        assert_eq!((r.session_id.as_str(), r.prompted), ("c", true));
+    }
+
+    #[test]
+    fn only_leaving_from_the_prompt_ends_a_session() {
+        let mut r = started();
+        apply(&mut r, &event("a", "SessionEnd", json!({"reason": "other"})));
+        assert!(!r.ended);
+        apply(&mut r, &event("a", "SessionEnd", json!({"reason": "prompt_input_exit"})));
+        assert!(r.ended);
+    }
+
+    #[test]
+    fn what_a_stopped_session_was_doing() {
+        let mut r = started();
+        apply(
+            &mut r,
+            &event(
+                "a",
+                "Stop",
+                json!({"last_assistant_message": "Done. Continue?", "background_tasks": [], "session_crons": [{}]}),
+            ),
+        );
+        assert_eq!((r.status, r.asking, r.crons), (Status::Idle, true, 1));
+        apply(
+            &mut r,
+            &event(
+                "a",
+                "Stop",
+                json!({"last_assistant_message": "Done.", "background_tasks": [{"type": "shell"}]}),
+            ),
+        );
+        assert_eq!((r.status, r.asking, r.crons), (Status::Background, false, 0));
+    }
+
+    #[test]
+    fn a_user_prompt_resets_the_deputy_streak() {
+        let mut r = started();
+        r.deputy_streak = 3;
+        r.deputy_prompt = true;
+        apply(&mut r, &event("a", "UserPromptSubmit", json!({"prompt": "go on"})));
+        assert_eq!(r.deputy_streak, 3);
+        apply(&mut r, &event("a", "UserPromptSubmit", json!({"prompt": "me"})));
+        assert_eq!(r.deputy_streak, 0);
+    }
+
+    #[test]
+    fn a_model_alias_is_kept_as_typed() {
+        let mut r = started();
+        apply(
+            &mut r,
+            &event("a", "PostModelSwitch", json!({"source": "command", "requested_model": "opus"})),
+        );
+        apply(&mut r, &event("a", "PostModelSwitch", json!({"source": "auto", "requested_model": null})));
+        apply(&mut r, &event("a", "PostModelSwitch", json!({"source": "resume", "requested_model": "old"})));
+        assert_eq!(r.model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn questions_read_well() {
+        let ask = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Tea?"}, {"question": "Milk?"}]}});
+        assert_eq!(question(&ask), "Tea? / Milk?");
+        let bash = json!({"tool_name": "Bash", "tool_input": {"command": "git push"}});
+        assert_eq!(question(&bash), "Allow Bash: git push");
+        assert_eq!(question(&json!({"tool_name": "mcp__x__y", "tool_input": {}})), "Allow mcp__x__y");
+    }
+}

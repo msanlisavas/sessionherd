@@ -1,0 +1,31 @@
+name: Bug report
+description: Something did not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `sherd doctor`
+      description: It contains folder names of your user account. Remove what you do not want to share.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Claude Code version, system and terminal
+      placeholder: 2.1.354, Windows 11, Windows Terminal
+    validations:
+      required: true
