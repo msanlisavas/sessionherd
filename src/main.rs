@@ -1,21 +1,28 @@
 //! sherd: restore, watch, change and answer many Claude Code sessions.
+mod accounts;
 mod bulk;
 mod claude;
 mod closed;
 mod cmd;
 mod deputy;
+mod edits;
 mod flags;
 mod hook;
 mod install;
+mod keep;
+mod keys;
 mod mcp;
 mod notify;
 mod paths;
 mod record;
+mod redact;
 mod repos;
 mod statusline;
 mod sys;
 mod terminal;
 mod ui;
+mod usage;
+mod vault;
 mod view;
 mod wrapper;
 
@@ -44,6 +51,11 @@ Usage: sherd [command]
 
   away [rules.md] [--model m]  This terminal answers for you while you are away
   back                         End away mode and show what was answered
+
+  usage [--week]               Which sessions used your limit, and why
+  keep [days]                  How long Claude Code keeps conversations, and which go soon
+  account                      Use another Claude account in some projects
+  key                          Keys that commands use and Claude does not see: sherd key help
 
   install [--at-login]         Set up hooks, the claude shell function, /sherd and the status line
       --statusline               also replace a status line of your own (uninstall brings it back)
@@ -129,6 +141,17 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
             Ok(deputy::away(a.rest.first().map(String::as_str), model.as_deref()))
         }
         "back" => Ok(deputy::back()),
+        "usage" => Ok(usage::run(if Args::parse(args, &["--week"])?.has("--week") { 7 * 24 } else { 5 })),
+        "keep" => {
+            let a = Args::parse(args, &["--yes"])?;
+            match a.rest.first().map(|d| d.parse()) {
+                None => Ok(keep::show()),
+                Some(Ok(days @ 1..=36_500)) => Ok(keep::set(days, a.has("--yes"))),
+                Some(_) => Err("give a number of days from 1 to 36500".into()),
+            }
+        }
+        "account" | "accounts" => accounts::main(args),
+        "key" | "keys" => keys::main(args),
         "install" => {
             let a = Args::parse(args, &["--at-login", "--statusline"])?;
             Ok(install::install(a.has("--at-login"), a.has("--statusline")))
@@ -167,6 +190,9 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let code = match args.split_first() {
+        Some((question, [])) if std::env::var_os(keys::ASKPASS_VAR).is_some() && question.contains(' ') => {
+            keys::askpass(question)
+        }
         None => ui::run(),
         Some((c, _)) if c == "hook" => {
             hook::run();

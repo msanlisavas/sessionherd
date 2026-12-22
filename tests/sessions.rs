@@ -50,6 +50,7 @@ impl World {
             .env("SESSIONHERD_NO_NOTIFY", "1")
             .env("SESSIONHERD_TERMINAL", "none")
             .env("SESSIONHERD_HOLD_SECS", "8")
+            .env("SESSIONHERD_PLAIN_KEYS", "1")
             .env("CLAUDE_CONFIG_DIR", self.root.join("claude"))
             .env("FAKE_SHERD", SHERD)
             .env("FAKE_DIR", dir)
@@ -395,9 +396,12 @@ fn install_and_uninstall_leave_the_rest_alone() {
     assert_eq!(installed["hooks"]["Stop"].as_array().unwrap().len(), 2);
     let skill = w.root.join("claude").join("skills").join("sherd").join("SKILL.md");
     assert!(fs::read_to_string(&skill).unwrap().contains("sherd"));
+    let keys = w.root.join("claude").join("skills").join("sherd-keys");
+    let text = fs::read_to_string(keys.join("SKILL.md")).unwrap();
+    assert!(text.contains(" key run STRIPE_KEY") && !text.contains("{{"), "{text}");
     assert_eq!(w.sherd(&["uninstall"]).0, 0);
     assert_eq!(fs::read_to_string(&settings).unwrap(), original);
-    assert!(!skill.parent().unwrap().exists());
+    assert!(!skill.parent().unwrap().exists() && !keys.exists());
 
     // A skill of the same name that the user wrote.
     fs::create_dir_all(skill.parent().unwrap()).unwrap();
@@ -724,4 +728,310 @@ fn starting_claude_offers_cut_sessions_once() {
     w.power_cut();
     let again = answer(&w, "e", "n\n");
     assert!(again.contains("Tea?") && !again.contains("resume"), "{again}");
+}
+
+#[test]
+fn commands_get_keys_that_are_not_shown() {
+    let w = World::new("keys");
+    let secret = "sk_test_51Habc/+xyz";
+    fs::write(w.root.join("my work; ö").join(".env"), format!("API_KEY={secret}\nPORT=3000\nEMPTY=\n"))
+        .unwrap();
+    let (code, text) = w.sherd(&["key", "import", ".env", "--as", "shop"]);
+    assert!(code == 0 && text.contains("secret: API_KEY") && !text.contains(secret), "{text}");
+
+    // The command really gets the value: the shell counts it.
+    let script = "echo \"${#API_KEY} $API_KEY $PORT\"; echo \"bad $API_KEY\" >&2; exit 7";
+    let (code, text) = w.sherd(&["key", "run", "shop/", "--", script]);
+    assert_eq!(
+        (code, text.replace('\r', "").as_str()),
+        (7, "19 [key shop/API_KEY] 3000\nbad [key shop/API_KEY]\n")
+    );
+    let (_, text) = w.sherd(&["key", "run", "OTHER=shop/API_KEY", "--", "echo \"${#OTHER} ${#API_KEY}\""]);
+    assert_eq!(text.trim(), "19 0");
+
+    // Nothing sherd wrote contains it in plain text, and neither does what it prints.
+    assert!(!w.sherd(&["key"]).1.contains(secret));
+    assert!(w.sherd(&["key", "log"]).1.contains("shop/API_KEY"));
+    if cfg!(windows) {
+        let saved = fs::read(w.root.join("state").join("keys").join("shop+API_KEY.key")).unwrap();
+        assert!(!String::from_utf8_lossy(&saved).contains("sk_test"));
+    }
+
+    // A second value from a file does not replace the first.
+    fs::write(w.root.join("my work; ö").join(".env"), "API_KEY=another_value\n").unwrap();
+    assert!(w.sherd(&["key", "import", ".env", "--as", "shop"]).1.contains("not saved: API_KEY"));
+
+    // Another project has to be allowed first, and an unknown key has to be given by the person.
+    let elsewhere = w.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    for (key, todo) in [("shop/API_KEY", "key allow"), ("NEW_KEY", "key add")] {
+        let mut command = w.command("cli", &["key", "run", key, "--", "echo ran $API_KEY"]);
+        let out = command.current_dir(&elsewhere).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(3) && out.stdout.is_empty() && text.contains(todo), "{text}");
+    }
+
+    assert_eq!(w.sherd(&["key", "remove", "shop/API_KEY"]).0, 0);
+    assert!(!w.sherd(&["key"]).1.contains("API_KEY"));
+}
+
+#[test]
+fn ssh_gets_a_password_but_no_other_answer() {
+    let w = World::new("askpass");
+    fs::write(w.root.join("my work; ö").join("env"), "BOX_PASSWORD=correct horse\n").unwrap();
+    w.sherd(&["key", "import", "env", "--as", "ssh"]);
+    let ask = |question: &str| w.sherd(&["key", "run", "--ssh", "ssh/BOX_PASSWORD", "--", SHERD, question]);
+    let (code, text) = ask("me@box's password: ");
+    assert_eq!((code, text.trim()), (0, "[key ssh/BOX_PASSWORD]"));
+    let (code, text) = ask("The host key is new. Are you sure (yes/no/[fingerprint])? ");
+    assert!(code == 1 && !text.contains("[key") && text.contains("server is new"), "{text}");
+    assert_eq!(ask("Verification code: ").0, 1);
+}
+
+#[test]
+fn a_command_left_in_the_background_does_not_block() {
+    let w = World::new("background");
+    fs::write(w.root.join("my work; ö").join("env"), "TOKEN=abcdefgh\n").unwrap();
+    w.sherd(&["key", "import", "env", "--as", "x"]);
+    let start = Instant::now();
+    let (code, text) = w.sherd(&["key", "run", "x/TOKEN", "--", "sleep 15 & echo started"]);
+    assert!(code == 0 && text.contains("started") && start.elapsed() < Duration::from_secs(10), "{text}");
+}
+
+#[test]
+fn two_sessions_that_change_the_same_file_are_told() {
+    let mut w = World::new("same-file");
+    for name in ["a", "b"] {
+        w.start(name, &["run"]);
+        w.ready(name, 1);
+        w.tell(name, &format!("prompt task {name}"));
+    }
+    let hooks = |w: &World, name: &str| {
+        let log = w.log(name);
+        log.lines().filter_map(|l| l.strip_prefix("hook PostToolUse ")).map(String::from).collect::<Vec<_>>()
+    };
+    w.tell("a", "edit /w/shop/cart.rs");
+    w.tell("b", "edit /w/shop/other.rs");
+    assert!(hooks(&w, "a").is_empty() && hooks(&w, "b").is_empty(), "different files");
+    w.tell("b", "edit /w/shop/cart.rs");
+    w.tell("b", "edit /w/shop/cart.rs");
+    let told = hooks(&w, "b");
+    assert_eq!(told.len(), 1, "once is enough: {told:?}");
+    let told: Value = serde_json::from_str(&told[0]).unwrap();
+    assert!(told["systemMessage"]
+        .as_str()
+        .unwrap()
+        .contains("cart.rs was also changed by the session \"task a\""));
+    // The second file is for Claude only.
+    w.tell("a", "edit /w/shop/other.rs");
+    w.tell("a", "edit /w/shop/cart.rs");
+    let told = hooks(&w, "a");
+    assert!(
+        told.len() == 2 && told[0].contains("systemMessage") && !told[1].contains("systemMessage"),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn conversations_are_kept_longer_on_request() {
+    let w = World::new("keep");
+    let old = |id: &str, days: u64| {
+        conversation(&w, id, &[json!({"type": "custom-title", "customTitle": format!("old {days}")})]);
+        let name = format!("{id}.jsonl");
+        for project in fs::read_dir(w.root.join("claude").join("projects")).unwrap().flatten() {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(project.path().join(&name)) {
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 86_400 + 60))
+                    .unwrap();
+            }
+        }
+    };
+    old("11111111-1111-4111-8111-111111111111", 28);
+    old("22222222-2222-4222-8222-222222222222", 10);
+    let (code, text) = w.sherd(&["keep"]);
+    assert!(
+        code == 0 && text.contains("30 days") && text.contains("old 28") && !text.contains("old 10"),
+        "{text}"
+    );
+
+    let settings = w.root.join("claude").join("settings.json");
+    fs::write(&settings, "{\"model\": \"opus\"}").unwrap();
+    assert_eq!(w.sherd(&["keep", "365"]).0, 0);
+    let read = || serde_json::from_str::<Value>(&fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(read(), json!({"model": "opus", "cleanupPeriodDays": 365}));
+    assert!(!w.sherd(&["keep"]).1.contains("old 28"));
+
+    // Less than now would delete some, so that takes a yes.
+    let (code, text) = w.sherd(&["keep", "20"]);
+    assert!(code == 1 && text.contains("delete 1 conversations"), "{text}");
+    assert_eq!(read()["cleanupPeriodDays"], 365);
+    assert_ne!(w.sherd(&["keep", "0"]).0, 0);
+    fs::write(&settings, "{ broken").unwrap();
+    assert_ne!(w.sherd(&["keep", "90"]).0, 0);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{ broken");
+}
+
+#[test]
+fn a_project_has_its_own_account() {
+    let mut w = World::new("account");
+    // As for a user who never set the variable: the default account is in the home folder.
+    let sherd = |w: &World, folder: &str, args: &[&str]| {
+        let mut c = w.command("cli", args);
+        let out = c.env_remove("CLAUDE_CONFIG_DIR").current_dir(w.root.join(folder)).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        (out.status.code().unwrap_or(-1), text.into_owned())
+    };
+    for folder in ["firm/shop", "own"] {
+        fs::create_dir_all(w.root.join(folder)).unwrap();
+    }
+    assert!(sherd(&w, "firm", &["account", "add", "work"]).1.contains("sherd install first"));
+    assert!(!w.root.join("state").join("config.json").exists());
+    assert_eq!(sherd(&w, "firm", &["install"]).0, 0);
+    fs::write(w.root.join("state").join("config.json"), "{\"notify\": false}").unwrap();
+    let (code, text) = sherd(&w, "firm", &["account", "add", "work"]);
+    assert_eq!(code, 0, "{text}");
+    let (code, text) = sherd(&w, "firm", &["account", "use", "work"]);
+    assert_eq!(code, 0, "{text}");
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(w.root.join("state").join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["notify"], false, "the rest of the file stays");
+    assert!(sherd(&w, "firm", &["doctor"]).1.contains("ok   hooks for the account work"));
+
+    // New sessions, by folder.
+    let account = w.root.join("home").join(".claude-work");
+    let used = |w: &World, fake: &str| {
+        let log = w.log(fake);
+        log.lines().filter_map(|l| l.strip_prefix("config ")).map(String::from).collect::<Vec<_>>()
+    };
+    for (fake, folder) in [("a", "firm/shop"), ("b", "own")] {
+        let mut c = w.command(fake, &["run"]);
+        let child =
+            c.env_remove("CLAUDE_CONFIG_DIR").current_dir(w.root.join(folder)).stdout(Stdio::null()).spawn();
+        w.started.push(child.unwrap());
+        w.ready(fake, 1);
+        w.tell(fake, "prompt go");
+        w.tell(fake, "stop Done.");
+    }
+    let work = |dir: &String| Path::new(dir).file_name() == account.file_name();
+    assert!(used(&w, "a").iter().all(work) && used(&w, "b") == ["default"]);
+    // `claude -p` in the project too, and a chosen folder wins over the project's.
+    let run = |w: &World, fake: &str, chosen: Option<&str>| {
+        let mut c = w.command(fake, &["run", "-p", "x", "--session-id", "s", "--", "x"]);
+        c.env_remove("CLAUDE_CONFIG_DIR").current_dir(w.root.join("firm"));
+        chosen.map(|dir| c.env("CLAUDE_CONFIG_DIR", dir));
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        w.ready(fake, 1);
+        // Ends by itself: on Windows, killing sherd would leave it running.
+        w.order(fake, "exit");
+        let _ = child.wait();
+        used(w, fake)
+    };
+    assert!(run(&w, "p", None).iter().all(work));
+    assert_eq!(run(&w, "q", Some("elsewhere")), ["elsewhere"]);
+
+    // A session keeps its account when it is relaunched, whatever the project uses by then.
+    assert_eq!(sherd(&w, "firm", &["account", "use", "default"]).0, 0);
+    let (code, text) = sherd(&w, "own", &["model", "opus", "--yes"]);
+    assert_eq!(code, 0, "{text}");
+    w.ready("a", 2);
+    w.ready("b", 2);
+    assert!(used(&w, "a").len() == 2 && used(&w, "a").iter().all(work));
+    assert_eq!(used(&w, "b"), ["default", "default"]);
+
+    let (code, text) = sherd(&w, "own", &["account", "remove", "work"]);
+    assert!(code == 0 && account.is_dir() && !account.join("skills").join("sherd").exists(), "{text}");
+    assert!(!fs::read_to_string(account.join("settings.json")).unwrap().contains("hook\""));
+    assert!(sherd(&w, "own", &["account"]).1.contains("one Claude account"));
+}
+
+#[test]
+#[cfg(windows)]
+fn a_command_with_a_key_ends_with_sherd() {
+    let w = World::new("tied");
+    fs::write(w.root.join("my work; ö").join("env"), "TOKEN=abcdefgh\n").unwrap();
+    w.sherd(&["key", "import", "env", "--as", "x"]);
+    let fake = fake_claude().to_string_lossy().into_owned();
+    let mut c = w.command("t", &["key", "run", "x/TOKEN", "--", &fake, "--session-id", "s"]);
+    let mut child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    w.ready("t", 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // Nobody is there any more to take an order.
+    sleep(Duration::from_millis(500));
+    w.order("t", "exit");
+    sleep(Duration::from_millis(500));
+    assert!(w.root.join("t").join("do").exists(), "the command still runs");
+}
+
+#[test]
+fn the_deputy_stays_within_its_account() {
+    let mut w = World::new("apart");
+    w.start("a", &["run"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt go");
+    // The same session, but of another account.
+    let tab = w.session()["tab"].as_str().unwrap().to_string();
+    let file = w.root.join("state").join("tabs").join(format!("{tab}.json"));
+    let set_account = |dir: Value| {
+        let mut record: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let old = record["config_dir"].take();
+        record["config_dir"] = dir;
+        fs::write(&file, record.to_string()).unwrap();
+        old
+    };
+    let own = set_account(json!(w.root.join("other").to_string_lossy()));
+    w.start("d", &["away"]);
+    until("the deputy starts", || w.log("d").contains("deputy ready"));
+    let folder = w.root.join("state").join("away").join("items");
+    let items = || fs::read_dir(&folder).map_or(0, |d| d.count());
+    w.tell("a", "stop Private. Continue?");
+    assert_eq!(items(), 0, "nothing of another account may reach the deputy");
+    set_account(own);
+    w.tell("a", "prompt more");
+    w.tell("a", "stop Continue?");
+    assert_eq!(items(), 1);
+}
+
+#[test]
+fn a_key_that_beats_the_accounts_is_mentioned() {
+    let w = World::new("beats");
+    fs::create_dir_all(w.root.join("state")).unwrap();
+    let config = json!({"accounts": {"work": {"dir": w.root.join("work"), "projects": []}}});
+    fs::write(w.root.join("state").join("config.json"), config.to_string()).unwrap();
+    let list = |key: Option<&str>| {
+        let mut c = w.command("cli", &["account"]);
+        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+            c.env_remove(name);
+        }
+        key.map(|k| c.env("ANTHROPIC_API_KEY", k));
+        String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned()
+    };
+    assert!(!list(None).contains("ANTHROPIC"));
+    let text = list(Some("secret-value"));
+    assert!(text.contains("ANTHROPIC_API_KEY is set") && !text.contains("secret-value"), "{text}");
+
+    // Once decided, there is nothing to warn about, and only the chosen accounts get the key.
+    for (name, how) in [("default", "subscription"), ("work", "api-key")] {
+        assert_eq!(w.sherd(&["account", "pays", name, how]).0, 0);
+    }
+    assert_ne!(w.sherd(&["account", "pays", "work", "cash"]).0, 0);
+    assert!(!list(Some("secret-value")).contains("is set on"));
+    let used = |fake: &str, dir: Option<&str>, name: &str| {
+        let mut c = w.command(fake, &["run", "-p", "x", "--session-id", "s", "--", "x"]);
+        c.env_remove("ANTHROPIC_API_KEY").env_remove("CLAUDE_CONFIG_DIR").env(name, "secret-value");
+        c.env("CLAUDE_ENV_FILE", w.root.join(format!("{fake}.env")));
+        dir.map(|d| c.env("CLAUDE_CONFIG_DIR", w.root.join(d)));
+        let mut child = c.stdout(Stdio::null()).spawn().unwrap();
+        w.ready(fake, 1);
+        w.order(fake, "exit");
+        let _ = child.wait();
+        let log = w.log(fake);
+        log.lines().find_map(|l| l.strip_prefix("key ")).unwrap().to_string()
+    };
+    assert_eq!(used("own", None, "ANTHROPIC_API_KEY"), "none");
+    assert_eq!(used("api", Some("work"), "ANTHROPIC_API_KEY"), "secret-value");
+    // Started by a session that had the key kept from it.
+    assert_eq!(used("nested", Some("work"), "SESSIONHERD_KEPT_ANTHROPIC_API_KEY"), "secret-value");
+    let handed = fs::read_to_string(w.root.join("own.env")).unwrap();
+    assert_eq!(handed, "export ANTHROPIC_API_KEY=\"$SESSIONHERD_KEPT_ANTHROPIC_API_KEY\"\n");
+    assert!(!w.root.join("api.env").exists());
 }

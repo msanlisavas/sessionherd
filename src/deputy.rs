@@ -1,6 +1,6 @@
 //! Away mode: questions from other sessions go to a deputy session, which answers or holds them.
 use crate::{
-    claude, hook,
+    accounts, claude, hook,
     paths::{self, now_ms, read_json, short, write_json},
     record::{self, Record, Status},
     wrapper::{self, Command},
@@ -111,6 +111,11 @@ pub fn active() -> bool {
     current().is_some()
 }
 
+/// Does the deputy answer this session? It reads the conversation, so only within its own account.
+pub fn covers(r: &Record) -> bool {
+    current().and_then(|away| record::load(&away.tab)).is_some_and(|deputy| accounts::same(&deputy, r))
+}
+
 fn log(entry: Entry) {
     let _ = paths::make_dir(&dir());
     let line = serde_json::to_string(&entry).unwrap_or_default() + "\n";
@@ -156,7 +161,9 @@ pub fn on_event(record: &Record, event: &Value) -> Option<Value> {
         "Stop" if record.status == Status::Idle && record.crons == 0 => Kind::Stopped,
         _ => return None,
     };
-    current()?;
+    if !covers(record) {
+        return None;
+    }
     let text = match kind {
         Kind::Stopped => record.last_message.clone(),
         _ => hook::question(event),
@@ -440,12 +447,24 @@ pub fn away(rules: Option<&str>, model: Option<&str>) -> i32 {
             );
         }
     }
+    // The deputy works for the account of the folder it was started in.
+    let here = std::env::current_dir().unwrap_or_default();
+    let config_dir = Some(accounts::for_folder(&here.to_string_lossy()));
+    let deputy = Record { config_dir: config_dir.clone(), ..Default::default() };
+    let (own, others): (Vec<_>, Vec<_>) =
+        record::running().into_iter().filter(|r| !r.deputy).partition(|r| accounts::same(&deputy, r));
+    if !others.is_empty() {
+        println!(
+            "\nOpen sessions of another account, which the deputy does not read or answer: {}",
+            others.len()
+        );
+    }
     let _ = fs::remove_dir_all(dir().join("items"));
     let _ = fs::remove_dir_all(dir().join("answers"));
     // Questions in plain text that are already open can still be answered.
-    let open: Vec<_> = record::running()
+    let open: Vec<_> = own
         .into_iter()
-        .filter(|r| !r.deputy && r.asking && r.crons == 0 && claude::status_now(r) == Status::Idle)
+        .filter(|r| r.asking && r.crons == 0 && claude::status_now(r) == Status::Idle)
         .collect();
     if !open.is_empty() {
         println!("\nThe deputy starts with questions that are already open:");
@@ -502,6 +521,7 @@ pub fn away(rules: Option<&str>, model: Option<&str>) -> i32 {
         session_id,
         cwd: home.to_string_lossy().into_owned(),
         name: "sherd deputy".into(),
+        config_dir,
         deputy: true,
         ..Default::default()
     };

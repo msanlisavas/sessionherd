@@ -1,6 +1,6 @@
 //! `sherd hook`: Claude Code runs it on session events. It never fails the session.
 use crate::{
-    claude, deputy,
+    accounts, claude, deputy, edits,
     paths::{now_ms, tail},
     record::{self, Record, Status},
 };
@@ -11,6 +11,8 @@ use std::io::Read;
 pub const TAB_VAR: &str = "SESSIONHERD_TAB";
 
 pub fn run() {
+    // Also for `claude -p`, which is not one of our tabs.
+    accounts::hand_to_commands();
     let Ok(tab) = std::env::var(TAB_VAR) else {
         return;
     };
@@ -21,6 +23,13 @@ pub fn run() {
     let Ok(event) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
         return;
     };
+    // Comes after every edit and changes nothing in the record.
+    if event["hook_event_name"] == "PostToolUse" {
+        if let Some(answer) = edits::on_edit(&event) {
+            println!("{answer}");
+        }
+        return;
+    }
     let mut ours = false;
     let Some(record) = record::update(&tab, |r| {
         ours = apply(r, &event);

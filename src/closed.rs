@@ -1,7 +1,7 @@
 //! Conversations that are not open anywhere, whether or not they ever ran through sherd. Claude Code
 //! keeps each one in `~/.claude/projects/<folder>/<session>.jsonl`.
 use crate::{
-    claude, flags, paths,
+    accounts, claude, flags, keep, paths,
     record::{self, Record},
     wrapper,
 };
@@ -22,14 +22,33 @@ pub const SHOWN: usize = 10;
 #[derive(Default)]
 pub struct Closed {
     read: HashMap<PathBuf, (SystemTime, Option<Record>)>,
+    /// How many Claude Code deletes within days, unless the user has chosen when it does.
+    pub expiring: usize,
 }
 
 impl Closed {
+    fn cached(&mut self, path: &Path, at: SystemTime) -> Option<Record> {
+        match self.read.get(path) {
+            Some((then, found)) if *then == at => found.clone(),
+            _ => {
+                let found = read(path, at);
+                self.read.insert(path.to_path_buf(), (at, found.clone()));
+                found
+            }
+        }
+    }
+
     /// Newest first. Until one is opened its `tab` is the session id.
     pub fn list(&mut self, limit: usize) -> Vec<Record> {
         let mut known: HashSet<String> = claude::all_live().into_iter().map(|l| l.session_id).collect();
         known.extend(record::running().into_iter().chain(record::cut()).map(|r| r.session_id));
         let mut files = files();
+        self.expiring = 0;
+        for dir in accounts::dirs().iter().filter(|d| keep::undecided(d)) {
+            let old = files.iter().filter(|(p, at)| keep::warns_about(*at) && p.starts_with(dir));
+            let old: Vec<_> = old.cloned().collect();
+            self.expiring += old.into_iter().filter(|(path, at)| self.cached(path, *at).is_some()).count();
+        }
         files.retain(|(_, at)| at.elapsed().map_or(true, |age| age.as_secs() < DAYS * 86_400));
         files.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
         let mut out = Vec::new();
@@ -40,23 +59,20 @@ impl Closed {
             if path.file_stem().is_some_and(|s| known.contains(&*s.to_string_lossy())) {
                 continue;
             }
-            let found = match self.read.get(&path) {
-                Some((then, found)) if *then == at => found.clone(),
-                _ => {
-                    let found = read(&path, at);
-                    self.read.insert(path, (at, found.clone()));
-                    found
-                }
-            };
-            out.extend(found.filter(|r| Path::new(&r.cwd).is_dir()));
+            out.extend(self.cached(&path, at).filter(|r| Path::new(&r.cwd).is_dir()));
         }
         out
     }
 }
 
-fn files() -> Vec<(PathBuf, SystemTime)> {
+/// The conversations of all accounts.
+pub fn files() -> Vec<(PathBuf, SystemTime)> {
+    accounts::dirs().iter().flat_map(|d| files_in(d)).collect()
+}
+
+pub fn files_in(claude: &Path) -> Vec<(PathBuf, SystemTime)> {
     let entries = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
-    entries(&paths::claude().join("projects"))
+    entries(&claude.join("projects"))
         .flat_map(|d| entries(&d.path()).collect::<Vec<_>>())
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .filter(|(p, _)| {
@@ -168,12 +184,19 @@ fn read(path: &Path, at: SystemTime) -> Option<Record> {
         permission_mode,
         model,
         transcript: path.to_string_lossy().into_owned(),
+        config_dir: Some(accounts::of_transcript(path)),
         prompted: true,
         status_at: at,
         updated: at,
         session_id,
         ..Default::default()
     })
+}
+
+/// The conversation in a file. Nothing if a script had it.
+pub fn describe(path: &Path) -> Option<Record> {
+    let at = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    read(path, at)
 }
 
 /// Gives a closed conversation a tab of its own, so it can be opened like a cut one.

@@ -47,6 +47,8 @@ pub struct Record {
     pub first_prompt: String,
     pub error: Option<String>,
     pub transcript: String,
+    /// `CLAUDE_CONFIG_DIR` of its account. Empty for the default, nothing in records of older versions.
+    pub config_dir: Option<String>,
     /// The conversation has at least one prompt, so `--resume` will find it.
     pub prompted: bool,
     /// Scheduled wakeups such as /loop.

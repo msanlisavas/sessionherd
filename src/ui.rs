@@ -3,10 +3,10 @@
 use crate::{
     bulk, claude,
     closed::{self, Closed},
-    deputy, install,
+    deputy, install, keep, keys,
     record::{self, Record, Status},
     repos::{self, Repo},
-    terminal, view,
+    terminal, usage, view,
     wrapper::Command,
 };
 use crossterm::{
@@ -26,6 +26,9 @@ pub enum Kind {
     Effort,
     Message,
 }
+
+/// What the help page offers, in the order of `view::help`.
+pub const HELP_ROWS: usize = 5;
 
 const OTHER: &str = "other...";
 
@@ -169,6 +172,9 @@ enum Exit {
     Open(bool),
     Away,
     Back,
+    Usage,
+    Keep,
+    Keys,
     Doctor,
     Setup,
 }
@@ -197,6 +203,8 @@ pub struct App {
     pub note: String,
     pub away: bool,
     not_set_up: bool,
+    /// Conversations that Claude Code deletes within days.
+    pub expiring: usize,
 }
 
 impl App {
@@ -208,6 +216,7 @@ impl App {
             outside: bulk::unmanaged(&record::running()),
             closed: self.reader.list(closed::SHOWN),
         };
+        self.expiring = self.reader.expiring;
         self.arrange(found);
     }
 
@@ -406,12 +415,15 @@ impl App {
 
     fn help_key(&mut self, code: KeyCode, at: usize) -> Option<Exit> {
         match code {
-            KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Help(0),
-            KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help(1),
+            KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Help(at.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help((at + 1).min(HELP_ROWS - 1)),
             KeyCode::Enter => {
                 self.mode = Mode::List;
                 return Some(match at {
                     0 => self.away_or_back(),
+                    1 => Exit::Usage,
+                    2 => Exit::Keep,
+                    3 => Exit::Keys,
                     _ => Exit::Doctor,
                 });
             }
@@ -608,6 +620,9 @@ pub fn run() -> i32 {
             }
             Ok(Exit::Away) => return deputy::away(None, None),
             Ok(Exit::Back) => drop(deputy::back()),
+            Ok(Exit::Usage) => drop(usage::run(5)),
+            Ok(Exit::Keep) => drop(keep::show()),
+            Ok(Exit::Keys) => drop(keys::list()),
             Ok(Exit::Doctor) => drop(install::doctor()),
             Ok(Exit::Setup) => {
                 install::install(false, false);

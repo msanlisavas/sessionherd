@@ -10,10 +10,12 @@ mod imp {
         ptr::null,
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, STILL_ACTIVE},
+        Foundation::{
+            CloseHandle, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
+        },
         System::{
             Console::*,
-            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
+            JobObjects::*,
             SystemInformation::GetTickCount,
             Threading::{
                 GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -57,6 +59,21 @@ mod imp {
                     AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
                 }
                 Tree(job)
+            }
+        }
+
+        /// Whether the programs end when this one does, however that happens.
+        pub fn tie(&self, tied: bool) {
+            unsafe {
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags =
+                    if tied { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 };
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of_val(&limits) as u32,
+                );
             }
         }
 
@@ -107,6 +124,13 @@ mod imp {
     /// Ctrl+C belongs to claude. A handler, unlike ignoring it, is not inherited by the child.
     pub fn leave_ctrl_c_to_child() {
         unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    }
+
+    /// Children with pipes of their own must not hold ours open too: whoever reads ours would wait for them.
+    pub fn keep_output() {
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
     }
 
     /// Seconds since the keyboard or mouse was last used.
@@ -209,6 +233,9 @@ mod imp {
             Tree
         }
 
+        /// Elsewhere whoever ends this program ends its process group.
+        pub fn tie(&self, _: bool) {}
+
         /// Asks claude to stop, then ends whatever it left running.
         pub fn stop(&self, child: &mut Child) -> io::Result<ExitStatus> {
             let mut rest = descendants(child.id());
@@ -265,6 +292,9 @@ mod imp {
             libc::signal(libc::SIGQUIT, handler);
         }
     }
+
+    /// Children with pipes of their own replace ours here.
+    pub fn keep_output() {}
 
     /// Seconds since something was typed in this terminal.
     pub fn input_idle_secs() -> Option<u64> {

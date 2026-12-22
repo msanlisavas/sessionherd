@@ -186,6 +186,54 @@ pub fn open(records: &[Record], carry_on: bool, say: &mut dyn FnMut(String)) -> 
     opened
 }
 
+/// Opens a small window that runs `sherd <args>` and closes when that ends.
+pub fn popup(args: &[&str]) -> bool {
+    let sherd = env::current_exe().unwrap_or_else(|_| "sherd".into());
+    let terminal = detect();
+    if terminal == Terminal::None {
+        return false;
+    }
+    let line = format!("{} {}", sh_quote(&sherd.to_string_lossy()), args.join(" "));
+    let mut process = match terminal {
+        // The program itself in a new window, which also comes to the front.
+        Terminal::Wt | Terminal::Console => Command::new(&sherd),
+        Terminal::Tmux => Command::new("tmux"),
+        Terminal::Gnome => Command::new("gnome-terminal"),
+        _ => Command::new("osascript"),
+    };
+    match terminal {
+        Terminal::Wt | Terminal::Console => process.args(args),
+        Terminal::Tmux => process.args(["new-window", &line]),
+        Terminal::Gnome => process.args(["--", "sh", "-c", &line]),
+        // Terminal.app: iTerm2 may not be allowed to be controlled by the program that asks.
+        _ => {
+            let script = apple_quote(&format!("{line}; exit"));
+            process.args([
+                "-e",
+                &format!("tell application \"Terminal\"\nactivate\ndo script {script}\nend tell"),
+            ])
+        }
+    };
+    for name in OF_A_SESSION {
+        process.env_remove(name);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Tests type into a console that nobody has to look at. Not in released programs.
+        let hidden = cfg!(debug_assertions) && env::var_os("SESSIONHERD_HIDDEN_POPUP").is_some();
+        let flags = if hidden { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE };
+        std::os::windows::process::CommandExt::creation_flags(&mut process, flags);
+    }
+    let started = process.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match started {
+        Ok(_) if cfg!(windows) => true,
+        Ok(mut child) => child.wait().is_ok_and(|s| s.success()),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 //! Commands that act on many sessions at once.
 use crate::{
-    claude,
+    accounts, claude,
     closed::{self, Closed},
     paths,
     paths::short,
@@ -59,7 +59,15 @@ pub fn needs_you(r: &Record) -> bool {
 }
 
 pub fn row(r: &Record, label: &str) -> String {
-    format!("{} {:<18} {:<34} {}", mark(r), short(&r.folder(), 18), short(&r.title(), 34), short(label, 70))
+    format!("{} {:<18} {:<34} {}", mark(r), short(&r.folder(), 18), short(&titled(r), 34), short(label, 70))
+}
+
+/// The title, after the name of its account if that is not the default one.
+pub fn titled(r: &Record) -> String {
+    match accounts::name_of(r.config_dir.as_deref()) {
+        Some(name) => format!("{name}: {}", r.title()),
+        None => r.title(),
+    }
 }
 
 /// Running sessions, with the status claude reports right now.
