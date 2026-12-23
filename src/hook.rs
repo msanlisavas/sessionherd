@@ -1,6 +1,6 @@
 //! `sherd hook`: Claude Code runs it on session events. It never fails the session.
 use crate::{
-    accounts, asks, claude, deputy, edits,
+    accounts, asks, claude, deputy, edits, names,
     paths::{now_ms, tail},
     record::{self, Record, Status},
 };
@@ -84,9 +84,10 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
             r.switching = false;
             r.ended = false;
             if let Some(title) = event["session_title"].as_str() {
-                r.name = title.to_string();
+                r.name = names::of(&r.session_id, title.to_string());
             }
             if event["source"] != "compact" {
+                names::settled(&r.session_id);
                 r.set_status(Status::Idle);
             }
         }

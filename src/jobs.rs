@@ -5,7 +5,7 @@ use crate::{
     asks::{self, Reply},
     bulk,
     closed::{self, Closed},
-    deputy, install, keep, keys, paths, record,
+    deputy, install, keep, keys, names, paths, record,
     record::Record,
     repos::{self, tidy, Repo},
     terminal, update,
@@ -60,6 +60,10 @@ pub enum Job {
         effort: Option<String>,
         mode: Option<String>,
         message: Option<String>,
+    },
+    Rename {
+        tab: String,
+        name: String,
     },
     /// Takes an interrupted session off the list.
     Forget {
@@ -218,6 +222,7 @@ impl Job {
                 }
                 Ok(bulk::open_tabs(vec![record], false))
             }
+            Job::Rename { tab, name } => names::rename(&tab, &name),
             Job::Forget { tab } => {
                 let cut = record::cut();
                 let r = cut.iter().find(|r| r.tab == tab).ok_or("that session is not in the list")?;

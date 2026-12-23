@@ -1,7 +1,7 @@
 //! What sessionherd reads from Claude Code itself. None of these files are a documented interface,
 //! so everything here returns "don't know" rather than failing.
 use crate::{
-    accounts, paths,
+    accounts, names, paths,
     record::{Record, Status},
 };
 use serde::Deserialize;
@@ -46,9 +46,14 @@ impl Live {
     }
 }
 
+fn named(mut l: Live) -> Live {
+    l.name = names::of(&l.session_id, l.name);
+    l
+}
+
 pub fn live(pid: u32) -> Option<Live> {
     let file = format!("{pid}.json");
-    accounts::dirs().iter().find_map(|d| paths::read_json(&d.join("sessions").join(&file)))
+    accounts::dirs().iter().find_map(|d| paths::read_json(&d.join("sessions").join(&file))).map(named)
 }
 
 /// Every interactive session whose process still runs.
@@ -62,6 +67,7 @@ pub fn all_live() -> Vec<Live> {
         .filter_map(|e| paths::read_json::<Live>(&e.path()))
         .filter(|l| l.pid != 0 && l.kind == "interactive")
         .filter(Live::runs)
+        .map(named)
         .collect()
 }
 

@@ -15,6 +15,7 @@ mod jobs;
 mod keep;
 mod keys;
 mod mcp;
+mod names;
 mod notify;
 mod pages;
 mod paths;
@@ -56,6 +57,7 @@ Usage: sherd [command]
   send <text> [names]          Send the same message
       --force                    also end background commands and scheduled wakeups
       --yes                      do not ask
+  rename <session> <new name>  Like /rename in Claude Code, without going there
   apply [names]                Do what is queued now, without waiting for a quiet keyboard
 
   away [rules.md] [--model m]  This terminal answers for you while you are away
@@ -135,6 +137,14 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
         "model" => bulk(|v| Command { model: Some(v), ..Default::default() }, "the model"),
         "effort" => bulk(|v| Command { effort: Some(v), ..Default::default() }, "the effort level"),
         "send" => bulk(|v| Command { message: Some(v), ..Default::default() }, "the message"),
+        "rename" => match args {
+            [which, name @ ..] if !name.is_empty() => {
+                let tab = bulk::find_one(which)?;
+                println!("{}", names::rename(&tab, &name.join(" "))?);
+                Ok(0)
+            }
+            _ => Err("usage: sherd rename <session> <new name>".into()),
+        },
         "mode" => {
             // A session must not give itself or others more freedom than the person did.
             if std::env::var_os("CLAUDECODE").is_some() {

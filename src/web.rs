@@ -327,7 +327,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
         });
         json!({
             "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
-            "title": r.title(), "account": accounts::name_of(r.config_dir.as_deref()),
+            "title": r.title(), "name": r.name, "account": accounts::name_of(r.config_dir.as_deref()),
             "text": text, "status": r.status, "at": r.status_at,
             "model": r.model, "effort": r.effort, "mode": mode_of(r),
             "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
@@ -347,7 +347,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             Row::Cut(r) => Some(one(r, "cut", bulk::cut_label(r))),
             Row::Closed(r) => Some(one(r, "closed", String::new())),
             Row::Outside(l) => Some(json!({
-                "tab": l.session_id, "session": l.session_id, "group": "outside", "title": l.name,
+                "tab": l.session_id, "session": l.session_id, "group": "outside", "title": l.name, "name": l.name,
                 "folder": Record { cwd: l.cwd.clone(), ..Default::default() }.folder(),
                 "place": paths::with_tilde(&l.cwd),
             })),

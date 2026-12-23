@@ -1,5 +1,6 @@
 //! One JSON file per tab: everything needed to bring the session back.
 use crate::{
+    names,
     paths::{self, now_ms},
     sys,
 };
@@ -193,8 +194,13 @@ impl Drop for Lock {
     }
 }
 
+fn named(mut r: Record) -> Record {
+    r.name = names::of(&r.session_id, r.name);
+    r
+}
+
 pub fn load(tab: &str) -> Option<Record> {
-    paths::read_json(&path(tab))
+    paths::read_json(&path(tab)).map(named)
 }
 
 pub fn save(record: &Record) -> io::Result<()> {
@@ -236,7 +242,7 @@ pub fn all() -> Vec<Record> {
         .flatten()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| paths::read_json(&e.path()))
+        .filter_map(|e| paths::read_json(&e.path()).map(named))
         .filter(|r: &Record| {
             let old = now_ms().saturating_sub(r.updated) > KEEP_DAYS * 86_400_000;
             if old && !r.alive() {

@@ -120,6 +120,19 @@ pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
     })
 }
 
+/// The tab of the one session with that name, open or not.
+pub fn find_one(wanted: &str) -> Result<String, String> {
+    let mut all = record::running();
+    all.extend(record::cut());
+    all.extend(crate::closed::Closed::default().list(200));
+    let found: Vec<&Record> = all.iter().filter(|r| r.matches(wanted)).collect();
+    match found[..] {
+        [one] => Ok(one.tab.clone()),
+        [] => Err(format!("no session is called {wanted}. See the names with: sherd status")),
+        _ => Err(format!("{} sessions are called {wanted}. Rename it on the page: sherd ui", found.len())),
+    }
+}
+
 /// A tab goes on with the sherd it was started with, and older ones would only restart the session.
 pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
     let old = targets.iter().filter(|r| r.wrapper_version.is_empty()).count();
