@@ -1,6 +1,6 @@
 //! What the screen of `ui.rs` looks like. Every page says in words what it shows and what Enter does.
 use crate::{
-    bulk, claude, keep,
+    bulk, claude, keep, limits,
     pages::TABS,
     paths,
     paths::{clean, short},
@@ -133,6 +133,7 @@ pub fn state(r: &Record) -> String {
         Status::Waiting => r.question.as_deref().map_or("asks for your permission or answer".into(), quoted),
         Status::Working => "working".into(),
         Status::Background => "running a background command".into(),
+        Status::Idle if r.limit.is_some() => limits::label(r).unwrap_or_default(),
         Status::Idle if r.error.is_some() => {
             format!("stopped with an error: {}", r.error.as_deref().unwrap_or_default())
         }

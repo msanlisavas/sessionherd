@@ -35,6 +35,9 @@ These were found out by trying. Please do not undo them without checking again.
 - **Closing the window is not finishing.** Only leaving from the prompt (`/exit`, Ctrl+C, Ctrl+D) ends a session for good.
 - **Claude Code's files in `~/.claude/sessions` are only a hint.** They are undocumented. Hooks are the main source.
 - **A session remembers the folder of its account.** A session passes `CLAUDE_CONFIG_DIR` on to what it starts, so the environment alone cannot tell which account another project uses.
+- **A conversation is copied to another account, never moved.** The old copy is the way back if something goes wrong. The newer one counts.
+- **Claude Code's question about another account is turned off only for conversations the user let sherd move.** With `--resume` it would stop there, in a tab that nobody watches.
+- **The transcript has to end with the limit before sherd goes on.** Claude Code may have continued by itself, and the work must not be done twice.
 - **`sherd key run` ends its command when it is ended itself, but not when the command finishes.** Claude Code ends only the program it started after a timeout; a server that was started on purpose has to stay.
 - **The environment file of a session gets the name of a kept API key, never its value.** The file stays on the disk. PowerShell commands need plain values, so they go without.
 - **The key window ignores typing until it has paused.** It comes to the front by itself, and a `y` meant for another window must not allow a key.
@@ -73,6 +76,11 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/vault.rs` | Saved keys, encrypted by the operating system |
 | `src/redact.rs` | Taking keys out of output |
 | `src/accounts.rs` | Which account, meaning which Claude folder, a project uses |
+| `src/limits.rs` | What happens when an account has used up its limit |
+| `src/tasks.rs` | Task lists |
+| `src/groups.rs` | Groups of sessions, saved messages |
+| `src/find.rs` | Search in all conversations |
+| `src/diff.rs` | What a session has changed, from git |
 | `src/usage.rs` | Which sessions used the limit |
 | `src/keep.rs` | How long conversations are kept |
 | `src/edits.rs` | Two sessions that change the same file |

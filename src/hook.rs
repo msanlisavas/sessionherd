@@ -1,6 +1,6 @@
 //! `sherd hook`: Claude Code runs it on session events. It never fails the session.
 use crate::{
-    accounts, asks, claude, deputy, edits, names,
+    accounts, asks, claude, deputy, edits, groups, limits, names,
     paths::{now_ms, tail},
     record::{self, Record, Status},
 };
@@ -30,9 +30,16 @@ pub fn run() {
         }
         return;
     }
+    let limit = (event["hook_event_name"] == "StopFailure" && event["error"] == "rate_limit")
+        .then(|| record::load(&tab).filter(|r| event["session_id"] == r.session_id.as_str()))
+        .flatten()
+        .and_then(|r| limits::just_reached(&r));
     let mut ours = false;
     let Some(record) = record::update(&tab, |r| {
         ours = apply(r, &event);
+        if ours && limit.is_some() {
+            r.limit = limit;
+        }
         ours
     }) else {
         return;
@@ -61,12 +68,18 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
         if !takes_over {
             return false;
         }
+        if event["source"] == "clear" {
+            groups::follow(&r.session_id, &id);
+        }
         r.prompted = event["source"] != "clear" && event["source"] != "startup";
         r.session_id = id;
         r.last_message.clear();
         r.first_prompt.clear();
         r.asking = false;
         r.crons = 0;
+        r.error = None;
+        r.limit = None;
+        r.halted = false;
         r.left = None;
     }
     for (value, slot) in
@@ -101,6 +114,8 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
             r.prompted = true;
             r.asking = false;
             r.error = None;
+            r.limit = None;
+            r.halted = false;
             r.left = None;
             if r.first_prompt.is_empty() {
                 r.first_prompt = field(event, "prompt").chars().take(500).collect();
@@ -119,9 +134,14 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
             r.set_status(if some("background_tasks") > 0 { Status::Background } else { Status::Idle });
             r.last_message = tail(&field(event, "last_assistant_message"), 4000);
             r.asking = claude::asks(&r.last_message);
+            r.halted = false;
+            // Claude Code may have continued by itself after a limit.
+            r.error = None;
+            r.limit = None;
         }
         "StopFailure" => {
             r.set_status(Status::Idle);
+            r.limit = None;
             r.error = Some(field(event, "last_assistant_message")).filter(|m| !m.is_empty());
         }
         "PostModelSwitch" => {

@@ -8,7 +8,7 @@ let state = null;
 let over = null;
 let draw = () => {};
 const ui = {
-  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false,
+  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false, team: null, query: '', old: null,
 };
 const set = change => { Object.assign(ui, change); draw(); };
 /** Text that was typed but not sent, by conversation. */
@@ -57,7 +57,8 @@ const busy = s => live(s) && s.group !== 'needs' && (s.status === 'working' || s
 const kindOf = s => s.group === 'needs' ? 'needs' : busy(s) ? 'busy' : live(s) ? 'idle' : s.group;
 const keyOf = s => s.session || s.tab;
 const nameOf = s => s.title || s.folder;
-const current = () => state?.sessions.find(s => keyOf(s) === ui.session);
+const current = () => state?.sessions.find(s => keyOf(s) === ui.session) || (ui.old && keyOf(ui.old) === ui.session ? ui.old : undefined);
+const teams = () => [...new Set(state.sessions.map(s => s.team).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
 // ---- Talking to sherd ----
 
@@ -251,6 +252,15 @@ function change(list, field, value) {
   return go();
 }
 
+const group = list => set({ dialog: {
+  title: list.length > 1 ? `Group for ${many(list.length, 'session')}` : `Group for ${nameOf(list[0])}`, button: 'Save', about: 'For example a client or a project. You can then write to all of them at once.',
+  fields: [{ id: 'name', label: 'Group', value: same(list, 'team') || '', hint: teams().join(', ') || 'Client A', optional: true, from: teams() }],
+  run: f => run({ do: 'group', sessions: list.map(s => s.session).filter(Boolean), name: f.name }),
+} });
+
+const moveTo = (list, account) => sure(`Go on with the account ${account}?`,
+  `The conversation is copied to ${account}. From then on that account can read all of it, and so can the administrators if it belongs to an organization.`, 'Move', () => run({ do: 'send', tabs: list.map(s => s.tab), account, now: true }));
+
 const stop = list => run({ do: 'send', tabs: list.map(s => s.tab), stop: true, now: true }, true)
   .then(ok => ok && note('Stopped'));
 
@@ -289,6 +299,7 @@ const ICONS = {
   back: ['m15 18-6-6 6-6'],
   more: ['M12 12h.01', 'M19 12h.01', 'M5 12h.01'],
   moon: ['M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401'],
+  save: ['m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z'],
   folder: ['M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
 };
 const Icon = ({ name, c = 'size-4' }) => html`<svg class=${cx('shrink-0', c)} viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -297,10 +308,15 @@ const Icon = ({ name, c = 'size-4' }) => html`<svg class=${cx('shrink-0', c)} vi
 const DOTS = { needs: 'bg-need', busy: 'bg-busy animate-pulse', idle: 'bg-good', cut: 'border-2 border-need', closed: 'border-2 border-line', outside: 'border-2 border-dim' };
 const Dot = ({ s }) => html`<span class=${cx('inline-block size-2 shrink-0 rounded-full', DOTS[kindOf(s)])} />`;
 
+const limitText = s => {
+  const left = s.limit.until * 1000 > Date.now() ? until(s.limit.until) : '';
+  if (s.limit.handled) return left ? `Limit reached, goes on in ${left}` : 'Limit reached, goes on in a moment';
+  return left ? `Limit reached, resets in ${left}` : 'Limit reached';
+};
 const statusText = s => ({
-  needs: s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
+  needs: s.limit ? limitText(s) : s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
   busy: s.status === 'background' ? 'A command runs in the background' : 'Working',
-  idle: 'Ready', cut: s.unfinished ? 'Interrupted before it finished' : 'Interrupted', closed: 'Closed', outside: 'Started without sherd',
+  idle: s.limit ? limitText(s) : 'Ready', cut: s.unfinished ? 'Interrupted before it finished' : 'Interrupted', closed: 'Closed', outside: 'Started without sherd',
 })[kindOf(s)];
 
 /** What a session does or said last. */
@@ -547,7 +563,7 @@ function headline() {
 
 const matches = s => {
   const words = ui.find.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = `${s.folder} ${s.title} ${s.place} ${s.account || ''}`.toLowerCase();
+  const text = `${s.folder} ${s.title} ${s.place} ${s.account || ''} ${s.team || ''}`.toLowerCase();
   return words.every(w => text.includes(w));
 };
 
@@ -562,6 +578,10 @@ const Tick = ({ s }) => html`<input type="checkbox" class="size-4 shrink-0 accen
 const moreItems = s => [
   { name: 'Rename', run: () => rename(s) },
   live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
+  live(s) && !s.waiting && state.accounts.length > 0 && { name: 'Move to another account...', run: () => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Which account goes on with this?</h2>
+    <div class="space-y-1.5">${state.accounts.filter(a => a !== (s.account || 'default')).map(a => html`<button type="button" class="block w-full rounded-xl border border-line px-3 py-2 text-left hover:border-ink" onClick=${() => moveTo([s], a)}>${a}</button>`)}</div>
+    <div class="flex justify-end"><button type="button" class="btn" onClick=${end}>Cancel</button></div></div>` } }) },
+  s.session && { name: s.team ? `Group: ${s.team}` : 'Put in a group...', run: () => group([s]) },
   live(s) && !s.waiting && { name: 'Compact the conversation', about: 'Shorter, so that it uses less of your limit', run: () => send([s], '/compact') },
   shut(s) && { name: 'Reopen', run: () => reopen([s], false) },
   { name: 'Copy the command to resume', run: () => navigator.clipboard.writeText(s.resume).then(() => note('Copied'), () => note(s.resume)) },
@@ -585,7 +605,7 @@ function Card({ s }) {
     <div class="flex items-center gap-2.5"><${Dot} s=${s} />
       <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold">${nameOf(s)}</button>
       <span class="text-xs text-dim">${ago(s.at)}</span><${Tick} s=${s} /></div>
-    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}</div>
+    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} on its list` : ''}</div>
     ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${waiting.text}` : glance(s) || 'Nothing said yet'}</p>`}
     <div class="mt-auto space-y-2">${!s.waiting && html`<${Reply} key=${keyOf(s)} s=${s} />`}
       <div class="-mx-1.5 flex items-center" onClick=${e => e.stopPropagation()}><${Settings} list=${[s]} up />
@@ -609,7 +629,9 @@ function Notices() {
 }
 
 function Overview() {
-  const all = state.sessions.filter(matches);
+  const groups = teams();
+  if (ui.team && !groups.includes(ui.team)) ui.team = null;
+  const all = state.sessions.filter(s => matches(s) && (!ui.team || s.team === ui.team));
   const list = kind => all.filter(s => kindOf(s) === kind);
   const cards = ['needs', 'busy', 'idle'].filter(k => ui.show === 'all' || ui.show === k).flatMap(list);
   const cut = ['all', 'cut'].includes(ui.show) ? list('cut') : [];
@@ -626,6 +648,9 @@ function Overview() {
       })}
       <label class="ml-auto flex h-9 w-full items-center gap-2 rounded-full border border-line px-3 focus-within:border-ink sm:w-60"><${Icon} name="search" c="size-4 text-dim" /><input type="text" class="min-w-0 flex-1 bg-transparent text-sm placeholder:text-dim" placeholder="Find a session" aria-label="Find a session" value=${ui.find} onInput=${e => set({ find: e.target.value })} /></label>
     </div>
+    ${groups.length > 0 && html`<div class="mt-2.5 flex flex-wrap items-center gap-1" role="group" aria-label="Groups"><span class="mr-1 text-sm text-dim">Group</span>
+      ${[null, ...groups].map(g => html`<button type="button" aria-pressed=${String(ui.team === g)} class=${cx('pick', ui.team === g && 'bg-soft font-medium text-ink')} onClick=${() => set({ team: g })}><span class="truncate">${g || 'All'}</span></button>`)}
+      ${ui.team && all.some(live) && html`<button type="button" class="pick underline" onClick=${() => set({ picked: new Set(all.filter(live).map(s => s.tab)) })}>Select ${many(all.filter(live).length, 'open session')}</button>`}</div>`}
     ${cards.length > 0 && html`<div class="mt-5 grid grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-4">${cards.map(s => html`<${Card} key=${keyOf(s)} s=${s} />`)}</div>`}
     ${cut.length > 0 && html`<${Section} title="Interrupted" about="The computer or the tab was closed" action=${cut.length > 1 && html`<button type="button" class="btn btn-sm" onClick=${() => reopen(cut, false)}>Reopen all ${cut.length}</button>`}>${rows(cut)}<//>`}
     ${shown && list('outside').length > 0 && html`<${Section} title="Started without sherd" about="You can read these here. To manage one, close it and reopen it from this page.">${rows(list('outside'))}<//>`}
@@ -633,6 +658,26 @@ function Overview() {
     ${!all.length && html`<p class="mt-16 text-center text-dim">${ui.find ? 'No session fits that.' : 'Start a session here, or type claude in a new terminal. It will show up on this page.'}</p>`}
     ${ui.picked.size > 0 && html`<${Bulk} />`}
   </div>`;
+}
+
+/** Messages that are sent often. A click sends one. */
+function Saved({ text, use }) {
+  const items = state.messages.map(m => ({ name: html`<span class="line-clamp-2 [overflow-wrap:anywhere]">${m}</span>`, run: () => use(m) }));
+  const mine = text.trim();
+  return html`<${Menu} up right c="icon size-9" title="Saved messages" label=${html`<${Icon} name="save" c="size-4.5" />`} items=${[
+    ...items, items.length > 0 && null,
+    mine && !state.messages.includes(mine) && { name: 'Save what you wrote', run: () => run({ do: 'keep-message', text: mine, keep: true }) },
+    { name: 'Edit the list...', about: items.length ? undefined : 'Messages you send often, one click away', run: () => set({ dialog: { body: SavedList } }) },
+  ]} />`;
+}
+
+function SavedList({ end }) {
+  const [text, setText] = useState('');
+  const add = async () => { if (text.trim() && await run({ do: 'keep-message', text, keep: true }, true)) setText(''); };
+  return html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Saved messages</h2>
+    ${state.messages.length > 0 && html`<ul class="card max-h-72 divide-y divide-line overflow-y-auto">${state.messages.map(m => html`<li class="flex items-start gap-2 py-1.5 pr-1.5 pl-3 text-sm"><span class="min-w-0 flex-1 py-1 whitespace-pre-wrap [overflow-wrap:anywhere]">${m}</span><button type="button" class="icon" aria-label=${`Delete ${m}`} onClick=${() => run({ do: 'keep-message', text: m, keep: false }, true)}><${Icon} name="x" /></button></li>`)}</ul>`}
+    <div class="flex items-end gap-2"><div class="min-w-0 flex-1 rounded-2xl border border-line px-3 py-1.5 focus-within:border-ink"><${Box} focus value=${text} onInput=${setText} onSend=${add} placeholder="Run the tests and commit" label="New message" /></div><button type="button" class="btn" disabled=${!text.trim()} onClick=${add}>Save</button></div>
+    <div class="flex justify-end"><button type="button" class="btn btn-main" onClick=${end}>Done</button></div></div>`;
 }
 
 /** Everything that can be done with several sessions at once. */
@@ -643,11 +688,12 @@ function Bulk() {
   const go = async () => { if (text.trim() && await send(list, text)) setText(''); };
   return html`<div class="fixed inset-x-3 bottom-18 z-20 mx-auto max-w-3xl rounded-3xl border border-line bg-page p-3 shadow-2xl md:bottom-6 md:left-60" role="region" aria-label="Selected sessions">
     <div class="flex items-end gap-2 px-1.5"><div class="min-w-0 flex-1 py-1.5"><${Box} value=${text} onInput=${setText} onSend=${go} placeholder=${`Message ${many(list.length, 'session')}`} /></div>
-      <button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
+      <${Saved} text=${text} use=${t => send(list, t)} /><button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
     <div class="mt-1.5 flex flex-wrap items-center gap-1">${up.length > 0 && html`<${Settings} list=${up} up />`}
       ${up.some(busy) && html`<button type="button" class="pick" onClick=${() => stop(up.filter(busy))}>Stop</button>`}
       ${up.length > 0 && html`<button type="button" class="pick" onClick=${() => run({ do: 'send', tabs: up.map(s => s.tab), now: true })}>Restart</button><button type="button" class="pick text-bad" onClick=${() => close(up)}>Close</button>`}
       ${down.length > 0 && html`<button type="button" class="pick" onClick=${() => reopen(down, false)}>Reopen ${down.length}</button>`}
+      <button type="button" class="pick" onClick=${() => group(list)}>Group</button>
       <span class="flex-1" /><button type="button" class="pick" onClick=${() => set({ picked: new Set(state.sessions.filter(live).map(s => s.tab)) })}>Select all open</button><button type="button" class="pick" onClick=${() => set({ picked: new Set() })}>Done</button></div></div>`;
 }
 
@@ -730,12 +776,64 @@ function Thread({ s, chat, earlier }) {
       <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
     ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
     ${busy(s) && html`<div class="flex items-center gap-2.5 text-sm text-dim"><${Dot} s=${s} />${statusText(s)}</div>`}
-    ${s.group === 'needs' && !s.waiting && !s.asking && s.message && html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${s.message}</div>`}`;
+    ${s.limit && html`<${AtLimit} s=${s} />`}
+    ${s.group === 'needs' && !s.limit && !s.waiting && !s.asking && s.message && html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${s.message}</div>`}`;
+}
+
+function AtLimit({ s }) {
+  const other = () => set({ page: 'accounts' });
+  return html`<section class="space-y-3 rounded-2xl border border-need/40 bg-need/5 p-4" aria-label="Limit reached"><div><h3 class="text-sm font-semibold">${limitText(s)}</h3>
+      <p class="mt-1 text-sm text-dim">${s.limit.handled ? 'You do not have to do anything. If you write to it, it goes on at once.' : 'If its terminal stays open, Claude Code may go on by itself after the reset. sherd can make sure of it, or go on with another account of yours.'}</p></div>
+    <div class="flex flex-wrap gap-2"><button type="button" class="btn btn-sm" onClick=${() => send([s], 'Continue.')}>Try now</button>
+      ${s.limit.handled ? html`<button type="button" class="btn btn-sm" onClick=${() => run({ do: 'stay', tab: s.tab })}>Do not go on by itself</button>` : html`<button type="button" class="btn btn-sm" onClick=${other}>Choose what happens at a limit</button>`}</div></section>`;
+}
+
+/** What the session does next, one after the other. */
+function Tasks({ s }) {
+  const all = s.tasks || [];
+  if (!all.length) return null;
+  const place = (t, to) => run({ do: 'place-task', tab: s.tab, id: t.id, to }, true);
+  const edit = async t => { if (await place(t, null)) { drafts.set(keyOf(s), [drafts.get(keyOf(s)), t.text].filter(Boolean).join('\n')); draw(); } };
+  const held = s.asking || s.waiting ? 'Goes on when you have answered' : s.limit ? 'Goes on after the limit' : s.halted ? 'Goes on when you write to it' : s.group === 'needs' ? 'Goes on when the problem is solved' : busy(s) ? 'Each one starts when the one before is done' : 'The next one starts in a moment';
+  return html`<section class="rounded-2xl border border-line" aria-label="Task list"><div class="flex items-baseline gap-2 px-3 pt-2 pb-1 text-sm"><h3 class="font-medium">Next, ${many(all.length, 'task')}</h3><span class="flex-1 truncate text-xs text-dim">${held}</span></div>
+    <ol class="max-h-44 overflow-y-auto pb-1.5">${all.map((t, n) => html`<li key=${t.id} class="flex items-center gap-1 pr-1.5 pl-3 text-sm"><span class="w-5 text-xs text-dim">${n + 1}</span><span class="min-w-0 flex-1 truncate" title=${t.text}>${t.text}</span>
+      ${n > 0 && html`<button type="button" class="icon size-7!" title="Earlier" aria-label=${`Earlier: ${t.text}`} onClick=${() => place(t, n - 1)}><${Icon} name="up" c="size-3.5" /></button>`}
+      <button type="button" class="icon size-7!" title="Edit" aria-label=${`Edit: ${t.text}`} onClick=${() => edit(t)}><${Icon} name="pencil" c="size-3.5" /></button>
+      <button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove: ${t.text}`} onClick=${() => place(t, null)}><${Icon} name="x" c="size-3.5" /></button></li>`)}</ol></section>`;
+}
+
+const LINE = { '+': 'bg-good/10 text-good', '-': 'bg-bad/10 text-bad', '@': 'bg-soft text-dim' };
+
+function File({ f, open: first }) {
+  const [open, setOpen] = useState(first);
+  const at = f.path.lastIndexOf('/') + 1;
+  return html`<section class="card overflow-hidden"><button type="button" aria-expanded=${String(open)} class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-soft" onClick=${() => setOpen(!open)}><${Icon} name="right" c=${cx('size-3.5 text-dim transition-transform', open && 'rotate-90')} />
+      <span class="min-w-0 flex-1 [overflow-wrap:anywhere]"><span class="text-dim">${f.path.slice(0, at)}</span><span class="font-medium">${f.path.slice(at)}</span></span>
+      ${f.what !== 'changed' && html`<span class="text-xs text-dim">${f.what}</span>`}${f.added > 0 && html`<span class="text-xs text-good tabular-nums">+${f.added}</span>`}${f.removed > 0 && html`<span class="text-xs text-bad tabular-nums">-${f.removed}</span>`}</button>
+    ${open && html`<div class="overflow-x-auto border-t border-line py-1 font-mono text-[.8rem] leading-relaxed" tabindex="0" aria-label=${f.path}><div class="w-max min-w-full">${f.lines.map(l => html`<div class=${cx('px-3 whitespace-pre', LINE[l[0]])}>${l || ' '}</div>`)}</div>
+      ${f.cut && html`<p class="px-3 py-1 font-sans text-dim">${f.lines.length ? 'There is more than fits here.' : 'This cannot be shown as text.'}</p>`}</div>`}</section>`;
+}
+
+/** What is different in the folder of a session. */
+function Changes({ s }) {
+  const [all, setAll] = useState(false);
+  const [data, again] = useData(`changes=${s.tab}${all ? '&all' : ''}`);
+  // Again whenever Claude has stopped.
+  useEffect(() => { if (!busy(s)) again(); }, [s.status]);
+  const tab = (name, on) => html`<button type="button" aria-pressed=${String(all === on)} class=${cx('btn btn-sm', all === on && 'btn-main')} onClick=${() => setAll(on)}>${name}</button>`;
+  const sum = what => data.files.reduce((n, f) => n + f[what], 0);
+  return html`<div class="mx-auto max-w-5xl space-y-3 px-4 py-6 md:px-6"><div class="flex flex-wrap items-center gap-2">${tab('Not committed', false)}${tab('Since the session began', true)}<span class="flex-1" /><button type="button" class="btn btn-sm" onClick=${again}>Look again</button></div>
+    ${!data ? html`<${Reading} />` : data.error ? html`<p class="py-12 text-center text-dim">${data.error}</p>` : html`
+      <p class="text-sm text-dim">${data.files.length ? html`${many(data.files.length + data.more, 'file')}, <span class="text-good">+${sum('added')}</span> <span class="text-bad">-${sum('removed')}</span>` : 'Nothing is different'}${data.branch ? ` on ${data.branch}` : ''}. Changes by you or by other sessions in ${data.folder} are in here too.</p>
+      ${data.commits.length > 0 && html`<ul class="card px-3 py-2 text-sm">${data.commits.map(c => html`<li class="truncate"><span class="font-mono text-[.8rem] text-dim">${c.split(' ')[0]}</span> ${c.slice(c.indexOf(' ') + 1)}</li>`)}</ul>`}
+      ${data.files.map((f, n) => html`<${File} key=${all + f.path} f=${f} open=${n < 6 && f.lines.length < 400} />`)}
+      ${data.more > 0 && html`<p class="text-sm text-dim">${many(data.more, 'more file')} not shown.</p>`}`}</div>`;
 }
 
 function Chat({ s }) {
   const key = keyOf(s);
   const [chat, earlier] = useChat(s);
+  const [changes, setChanges] = useState(false);
   const [, typed] = useState(0);
   const text = drafts.get(key) || '';
   const write = v => { drafts.set(key, v); typed(n => n + 1); };
@@ -745,11 +843,12 @@ function Chat({ s }) {
   // Stays at the end while new text arrives, unless the person has scrolled up to read.
   useLayoutEffect(() => {
     const el = scroll.current;
+    if (changes) return;
     if (low.current) el.scrollTop = el.scrollHeight;
     else if (el.scrollTop < 60 && height.current && el.scrollHeight > height.current) el.scrollTop += el.scrollHeight - height.current;
     height.current = el.scrollHeight;
   });
-  useEffect(() => { low.current = true; height.current = 0; scroll.current.scrollTop = scroll.current.scrollHeight; }, [key]);
+  useEffect(() => { low.current = true; height.current = 0; scroll.current.scrollTop = changes ? 0 : scroll.current.scrollHeight; }, [key, changes]);
   const go = async more => {
     if (!text.trim()) return;
     write('');
@@ -758,6 +857,7 @@ function Chat({ s }) {
     if (!await send([s], text, more)) write(text);
   };
   const used = chat?.tokens;
+  const list = async () => { const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
   const readOnly = s.group === 'outside';
   return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)}>
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
@@ -765,19 +865,22 @@ function Chat({ s }) {
       <div class="min-w-0 flex-1"><div class="flex items-center gap-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1><button type="button" class="icon -my-1 size-7!" title="Rename" aria-label="Rename" onClick=${() => rename(s)}><${Icon} name="pencil" c="size-3.5" /></button></div>
         <p class="flex items-center gap-1.5 truncate text-xs text-dim"><${Dot} s=${s} />${statusText(s)}, ${s.place}${s.account ? `, account ${s.account}` : ''}</p></div>
       ${used > 0 && html`<span class="hidden text-xs text-dim sm:block" title="How much Claude reads with every answer. /compact makes it shorter.">${amount(used)} tokens</span>`}
+      ${s.group !== 'outside' && html`<button type="button" aria-pressed=${String(changes)} class=${cx('btn btn-sm', changes && 'btn-main')} onClick=${() => setChanges(!changes)}>Changes</button>`}
       ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${() => reopen([s], !!s.unfinished)}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}
       ${!readOnly && html`<${Menu} up=${false} right c="icon" title="More" label=${html`<${Icon} name="more" />`} items=${moreItems(s)} />`}</header>
-    <div ref=${scroll} class="min-h-0 flex-1 overflow-y-auto" tabindex="0" aria-label="Conversation" onScroll=${e => { const t = e.target; low.current = t.scrollHeight - t.scrollTop - t.clientHeight < 60; }}>
-      <div class="mx-auto max-w-3xl space-y-5 px-4 py-6 md:px-6">
+    <div ref=${scroll} class="min-h-0 flex-1 overflow-y-auto" tabindex="0" aria-label="Conversation" onScroll=${e => { if (changes) return; const t = e.target; low.current = t.scrollHeight - t.scrollTop - t.clientHeight < 60; }}>
+      ${changes ? html`<${Changes} key=${s.tab} s=${s} />` : html`<div class="mx-auto max-w-3xl space-y-5 px-4 py-6 md:px-6">
         ${chat ? html`<${Thread} s=${s} chat=${chat} earlier=${earlier} />` : html`<p class="text-dim">Reading...</p>`}
         ${chat && !chat.items.length && !sent.get(key) && !busy(s) && html`<p class="py-16 text-center text-dim">Nothing said yet. What should Claude do in ${s.folder}?</p>`}
-      </div></div>
-    <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} />
+      </div>`}</div>
+    <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} /><${Tasks} s=${s} />
       ${readOnly ? html`<p class="rounded-2xl bg-soft px-4 py-3 text-sm text-dim">This session was started without sherd, so it can only be read here. To manage it, type /exit in its terminal and reopen it from this page.</p>`
       : !s.waiting && html`<div class="rounded-3xl border border-line bg-page p-2 shadow-sm focus-within:border-ink">
         <div class="px-2.5 pt-1.5 pb-2"><${Box} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Write the next message. Claude gets it when it is done' : 'Message Claude'} /></div>
-        <div class="flex items-center">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
+        <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
+          ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when the rest of the list is done" onClick=${list}><${Icon} name="plus" /> Add to list</button>`}
+          <${Saved} text=${text} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
   </section>`;
 }
@@ -835,7 +938,7 @@ function Dialog() {
       ${d.fields?.map(f => html`<label class="block space-y-1.5"><span class="text-sm font-medium">${f.label}</span>
         ${f.options ? html`<select name=${f.id} class="field">${f.options.map(([v, t]) => html`<option value=${v}>${t}</option>`)}</select>`
         : f.long ? html`<textarea name=${f.id} rows="10" class="field h-auto py-2 font-mono text-[.8rem]">${f.value}</textarea>`
-        : html`<input name=${f.id} value=${f.value} onFocus=${e => f.value && e.target.select()} type=${f.secret ? 'password' : 'text'} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}</label>`)}
+        : html`<input name=${f.id} value=${f.value} onFocus=${e => f.value && e.target.select()} type=${f.secret ? 'password' : 'text'} list=${f.from ? `list-${f.id}` : null} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}${f.from && html`<datalist id=${`list-${f.id}`}>${f.from.map(o => html`<option value=${o} />`)}</datalist>`}</label>`)}
       <div class="flex justify-end gap-2 pt-2">${d.button && html`<button type="button" class="btn" data-first=${d.danger ? '' : null} onClick=${end}>Cancel</button>`}
         <button class=${cx('btn btn-main', d.danger && 'border-bad! bg-bad! text-white!')} disabled=${busyNow}>${busyNow && d.wait || d.button || 'OK'}</button></div></form>`}
   </dialog>`;
@@ -929,6 +1032,7 @@ function Palette() {
   const all = [
     ...ordered().map(s => ({ name: nameOf(s), about: `${s.folder}, ${statusText(s).toLowerCase()}`, s, run: () => openChat(s) })),
     { name: 'New session', icon: 'plus', run: newSession },
+    { name: 'Search all conversations', icon: 'search', run: () => set({ page: 'search', query: '' }) },
     ...PAGES.map(([id, name, icon]) => ({ name, about: 'Page', icon, run: () => set({ page: id }) })),
     live1.length > 0 && { name: 'Auto mode for all open sessions', icon: 'check', run: () => change(live1, 'mode', 'auto') },
     live1.length > 0 && { name: 'Ask first in all open sessions', icon: 'check', run: () => change(live1, 'mode', 'manual') },
@@ -939,6 +1043,7 @@ function Palette() {
   ].filter(Boolean);
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
   const found = all.filter(a => words.every(w => `${a.name} ${a.about || ''}`.toLowerCase().includes(w))).slice(0, 40);
+  if (text.trim().length > 1) found.push({ name: `Search all conversations for "${text.trim()}"`, icon: 'search', run: () => set({ page: 'search', query: text.trim() }) });
   const go = a => { end(); a?.run(); };
   const keys = e => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
@@ -1018,12 +1123,13 @@ function Accounts() {
   return html`<${Page} title="Accounts" about="Which Claude account your projects use, and what pays for it" action=${html`<button type="button" class="btn btn-main" onClick=${add}><${Icon} name="plus" /> Add account</button>`}>
     ${!data ? html`<${Reading} />` : html`
       ${data.overriding && data.accounts.some(a => !a.pays) && html`<p class="mb-4 rounded-2xl border border-need/40 bg-need/5 px-4 py-3 text-sm">${data.overriding} is set on this computer. Claude Code may use it instead of a subscription, and claude -p always does. Choose what pays for each account.</p>`}
+      <${LimitChoice} data=${data} act=${act} />
       <div class="space-y-4">${data.accounts.map(a => html`<section class="card p-5"><div class="flex flex-wrap items-center gap-3"><div class="min-w-40 flex-1"><h2 class="font-semibold">${a.name}</h2><p class="text-sm text-dim">${a.login || 'Not signed in'}</p></div>${pays(a)}
           ${a.name !== 'default' && html`<button type="button" class="btn" onClick=${() => act({ do: 'sign-in', name: a.name })}>Sign in</button>
             <button type="button" class="btn btn-bad" onClick=${() => sure(`Remove ${a.name}?`, `Its login and conversations stay in ${a.dir}.`, 'Remove', () => act({ do: 'remove-account', name: a.name }))}>Remove</button>`}</div>
         ${a.name === 'default' ? html`<p class="mt-3 text-sm text-dim">Used in every folder that no other account has.</p>` : html`<ul class="mt-4 space-y-1">${a.folders.map(f => html`<li class="flex items-center gap-2 rounded-xl bg-soft py-1 pr-1 pl-3 text-sm"><span class="min-w-0 flex-1 truncate">${f}</span><button type="button" class="icon" aria-label=${`Take ${f} away from ${a.name}`} onClick=${() => act({ do: 'use', account: 'default', folder: f })}><${Icon} name="x" /></button></li>`)}
           <li><button type="button" class="btn btn-sm mt-1" onClick=${() => chooseFolder(`Which folder uses ${a.name}?`, folder => act({ do: 'use', account: a.name, folder }))}><${Icon} name="plus" /> Add a folder</button></li></ul>`}</section>`)}</div>
-      <p class="mt-4 text-sm text-dim">An account is used in its folders and everything below them. Existing conversations stay with the account they were made with.</p>`}<//>`;
+      <p class="mt-4 text-sm text-dim">An account is used in its folders and everything below them. Existing conversations stay with the account they were made with, unless you move them.</p>`}<//>`;
 }
 
 function Keys() {
@@ -1043,6 +1149,57 @@ function Keys() {
           <button type="button" class="btn btn-sm" onClick=${() => save(k.name)}>Replace</button><button type="button" class="btn btn-sm btn-bad" onClick=${() => sure(`Delete ${k.name}?`, 'It cannot be brought back.', 'Delete', () => act({ do: 'remove-key', name: k.name }))}>Delete</button></div>
         ${k.places.length > 0 && html`<div class="mt-3 flex flex-wrap gap-1.5">${k.places.map(p => html`<span class="flex items-center rounded-full bg-soft pl-3 text-sm">${p.name}<button type="button" class="icon size-7" aria-label=${`Do not allow ${k.name} in ${p.name}`} onClick=${() => act({ do: 'disallow', name: k.name, project: p.id })}><${Icon} name="x" c="size-3.5" /></button></span>`)}</div>`}</section>`)}</div>
       <p class="mt-4 text-sm text-dim">Each project has to ask you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p>`}<//>`;
+}
+
+const searches = new Map();
+/** Words in every conversation on this computer. */
+function Search() {
+  const words = ui.query;
+  const [text, setText] = useState(words);
+  const [answer, setAnswer] = useState(searches.get(words) || (words ? 'busy' : null));
+  useEffect(() => {
+    if (answer !== 'busy') return;
+    read('find=' + encodeURIComponent(words)).then(got => { searches.set(words, got); setAnswer(got); }, e => { setAnswer(null); note(e.message, true); });
+  }, [answer]);
+  const go = () => {
+    const next = text.trim();
+    if (next.length < 2) return;
+    searches.delete(next);
+    if (next === words) setAnswer('busy'); else set({ query: next });
+  };
+  const open = f => {
+    const known = state.sessions.find(s => s.session === f.session);
+    if (known) return openChat(known);
+    const old = { tab: f.session, session: f.session, group: 'closed', title: f.title, folder: f.folder, place: f.place, at: f.at, resume: `claude --resume ${f.session}` };
+    set({ old });
+    openChat(old);
+  };
+  return html`<${Page} title="Search all conversations" about="Also old ones that no list shows any more">
+    <form class="flex gap-2" onSubmit=${e => { e.preventDefault(); go(); }}><input type="text" class="field" aria-label="Words to look for" placeholder="payment error" value=${text} onInput=${e => setText(e.target.value)} /><button class="btn btn-main h-10" disabled=${text.trim().length < 2 || answer === 'busy'}>Search</button></form>
+    <div class="mt-6" role="status">${answer === 'busy' ? html`<p class="text-dim">Looking through your conversations...</p>` : answer && !answer.found.length ? html`<p class="text-dim">No conversation has all of these words in one message.</p>` : ''}</div>
+    ${answer?.found?.length > 0 && html`<ul class="card divide-y divide-line overflow-hidden">${answer.found.map(f => html`<li><button type="button" class="block w-full px-4 py-3 text-left hover:bg-soft" onClick=${() => open(f)}>
+      <span class="flex gap-3"><span class="min-w-0 flex-1 truncate"><span class="font-medium">${f.title}</span> <span class="text-sm text-dim">${f.folder}</span></span><span class="text-xs text-dim">${ago(f.at)}</span></span>
+      <span class="mt-0.5 line-clamp-2 text-sm text-dim [overflow-wrap:anywhere]">${f.you ? 'You: ' : ''}${f.before}<mark class="rounded bg-need/20 text-ink">${f.hit}</mark>${f.after}</span></button></li>`)}</ul>
+      ${answer.more && html`<p class="mt-3 text-sm text-dim">There may be more. Use more words to find it.</p>`}`}<//>`;
+}
+
+/** What happens when an account has used up its limit. */
+function LimitChoice({ data, act }) {
+  const now = state.atLimit;
+  const able = data.accounts.filter(a => a.login && a.pays !== 'api-key').map(a => a.name);
+  const choose = (how, accounts = []) => act({ do: 'at-limit', how, accounts });
+  const start = () => sure('Switch accounts at a limit?', 'When an account has used up its limit, sherd copies the conversation to the one with the most left and goes on there. That account can then read all of it, and so can the administrators if it belongs to an organization.\n\nAnthropic does not say clearly whether switching between your own accounts at a limit is fine. This is your decision.', 'Switch at a limit', () => choose('switch', able));
+  const flip = name => {
+    const pool = now.accounts.includes(name) ? now.accounts.filter(a => a !== name) : [...now.accounts, name];
+    if (pool.length < 2) return note('At least two accounts have to stand in for each other', true);
+    choose('switch', pool);
+  };
+  const option = (id, name, about, pick, off) => html`<label class=${cx('flex gap-3 rounded-xl px-3 py-2', off ? 'opacity-60' : 'cursor-pointer hover:bg-soft')}><input type="radio" name="at-limit" class="mt-1 size-4 accent-ink" disabled=${off} checked=${now.do === id} onChange=${e => { e.target.checked = now.do === id; pick(); }} /><span><span class="block text-sm font-medium">${name}</span><span class="block text-sm text-dim">${about}</span></span></label>`;
+  return html`<section class="card mb-4 p-5"><h2 class="mb-2 font-semibold">When a limit is reached</h2><div class="-mx-3" role="radiogroup" aria-label="When a limit is reached">
+    ${option('leave', 'Leave it to Claude Code', 'It can go on by itself after the reset, as long as the computer stays awake', () => choose('leave'))}
+    ${option('continue', 'Go on after the reset', 'sherd makes sure of it, also after sleep or a restart of the session', () => choose('continue'))}
+    ${option('switch', 'Go on with another account', able.length < 2 ? 'For this, sign in to a second account below' : 'If none has anything left, it goes on after the first reset', start, able.length < 2 && now.do !== 'switch')}</div>
+    ${now.do === 'switch' && html`<div class="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line pt-3 text-sm"><span class="text-dim">These stand in for each other</span>${[...new Set([...able, ...now.accounts])].map(a => html`<label class="flex items-center gap-2"><input type="checkbox" class="size-4 accent-ink" checked=${now.accounts.includes(a)} onChange=${e => { e.target.checked = now.accounts.includes(a); flip(a); }} />${a}</label>`)}</div>`}</section>`;
 }
 
 function History() {
@@ -1090,7 +1247,7 @@ function App() {
   const needs = state.sessions.filter(s => s.group === 'needs').length;
   const link = ([id, name, icon], small) => html`<button type="button" aria-current=${ui.page === id ? 'page' : null} class=${cx(small ? 'relative flex flex-1 flex-col items-center gap-0.5 py-2 text-[.68rem]' : 'flex h-9 w-full items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', ui.page === id ? cx('font-medium text-ink', !small && 'bg-soft') : 'text-dim')} onClick=${() => set({ page: id })}>
     <${Icon} name=${icon} c=${small ? 'size-5' : 'size-4'} /><span class=${small ? '' : 'flex-1 text-left'}>${name}</span>${id === 'chats' && needs > 0 && html`<span class=${cx('rounded-full bg-need px-1.5 text-xs font-medium text-page', small && 'absolute top-1 left-1/2 ml-1.5')}>${needs}</span>`}</button>`;
-  const View = { overview: Overview, chats: Chats, usage: Usage, accounts: Accounts, keys: Keys, history: History }[ui.page];
+  const View = { overview: Overview, chats: Chats, usage: Usage, accounts: Accounts, keys: Keys, history: History, search: Search }[ui.page];
   return html`<div class="flex h-dvh">
     <aside class="hidden w-56 shrink-0 flex-col gap-1 border-r border-line bg-side p-3 md:flex">
       <div class="flex items-center gap-2 px-2 py-2 text-lg font-semibold tracking-tight"><${Logo} />sherd</div>
@@ -1098,7 +1255,7 @@ function App() {
       <nav aria-label="Pages" class="space-y-0.5">${PAGES.map(p => link(p))}</nav><span class="flex-1" />
       <${Limits} />
       <button type="button" class=${cx('flex h-9 items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', state.away ? 'bg-busy/10 font-medium text-busy' : 'text-dim')} onClick=${away}><${Icon} name="moon" />${state.away ? "I'm back" : 'Away mode'}</button><${Version} c="mt-1" /></aside>
-    <main class="flex min-w-0 flex-1 flex-col overflow-y-auto pb-14 md:pb-0" key=${ui.page}><${View} /></main>
+    <main class="flex min-w-0 flex-1 flex-col overflow-y-auto pb-14 md:pb-0" key=${ui.page === 'search' ? 'search ' + ui.query : ui.page}><${View} /></main>
     <nav aria-label="Pages" class=${cx('fixed inset-x-0 bottom-0 z-10 border-t border-line bg-page md:hidden', ui.page === 'chats' && ui.session ? 'flex' : 'flex')}>${PAGES.map(p => link(p, true))}</nav>
     <${Dialog} key=${ui.dialog?.title || 'body'} />${ui.palette && html`<${Palette} />`}
     <${Toasts} />

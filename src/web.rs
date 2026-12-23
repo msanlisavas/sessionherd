@@ -4,11 +4,11 @@
 use crate::{
     accounts, asks, bulk,
     chat::{self, Want},
-    claude, deputy, install,
+    claude, deputy, diff, find, groups, install,
     jobs::Job,
-    keep, keys, paths,
+    keep, keys, limits, paths,
     record::{Record, Status},
-    repos, statusline, sys, terminal,
+    repos, statusline, sys, tasks, terminal,
     ui::{App, Kind, Row},
     update, usage, view,
     wrapper::Command,
@@ -313,6 +313,7 @@ fn conversation(what: &str) -> Option<Value> {
 /// The sessions as the page shows them, in the order of the screen.
 fn state(app: &App, glances: &mut Glances) -> Value {
     let mut asks = asks::open();
+    let teams = groups::all();
     let mut one = |r: &Record, group: &str, text: String| {
         let (own, others) = std::mem::take(&mut asks).into_iter().partition::<Vec<_>, _>(|a| a.tab == r.tab);
         asks = others;
@@ -347,7 +348,9 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
             // Grows with the conversation.
             "size": live.then_some(size), "doing": doing,
-            "resume": r.resume_command(),
+            "resume": r.resume_command(), "halted": r.halted,
+            "tasks": tasks::of(&r.tab), "team": teams.get(&r.session_id),
+            "limit": r.limit.as_ref().filter(|_| live).map(|l| json!({"until": l.until, "handled": limits::handled(r)})),
             "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).filter(|_| live),
             "message": r.error.as_ref().or(r.question.as_ref()).unwrap_or(&r.last_message),
         })
@@ -371,14 +374,43 @@ fn state(app: &App, glances: &mut Glances) -> Value {
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
+        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(),
         "version": update::HERE, "update": update::available(),
     })
+}
+
+/// Text as it stands in an address.
+fn unescape(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        match code.and_then(|c| u8::from_str_radix(c, 16).ok()) {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What the other parts of the page ask for when they are opened.
 fn data(what: &str) -> Option<Value> {
     if let Some(what) = what.strip_prefix("chat=") {
         return conversation(what);
+    }
+    if let Some(what) = what.strip_prefix("find=") {
+        return Some(json!(find::all(&unescape(what))));
+    }
+    if let Some(what) = what.strip_prefix("changes=") {
+        let (tab, all) = what.strip_suffix("&all").map_or((what, false), |tab| (tab, true));
+        return Some(json!(diff::of(tab, all)));
     }
     Some(match what {
         "usage" => json!(usage::overview(5)),

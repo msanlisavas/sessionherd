@@ -7,13 +7,17 @@ mod claude;
 mod closed;
 mod cmd;
 mod deputy;
+mod diff;
 mod edits;
+mod find;
 mod flags;
+mod groups;
 mod hook;
 mod install;
 mod jobs;
 mod keep;
 mod keys;
+mod limits;
 mod mcp;
 mod names;
 mod notify;
@@ -24,6 +28,7 @@ mod redact;
 mod repos;
 mod statusline;
 mod sys;
+mod tasks;
 mod terminal;
 mod ui;
 mod update;
@@ -58,14 +63,20 @@ Usage: sherd [command]
       --force                    also end background commands and scheduled wakeups
       --yes                      do not ask
   rename <session> <new name>  Like /rename in Claude Code, without going there
+  task <session> [text]        Put something on the list of a session. It starts when the rest is done
+      --clear                    empty the list
+  group <group> <names>        Put sessions in a group. @group then stands for all of them (--none: no group)
   apply [names]                Do what is queued now, without waiting for a quiet keyboard
 
   away [rules.md] [--model m]  This terminal answers for you while you are away
   back                         End away mode and show what was answered
 
+  find <words>                 Find words in all conversations, also old ones
   usage [--week]               Which sessions used your limit, and why
   keep [days]                  How long Claude Code keeps conversations, and which go soon
   account                      Use another Claude account in some projects
+      limit <what>               at a usage limit: leave, continue (after the reset), or switch <account> <account>
+      move <account> [names]     go on with another account
   key                          Keys that commands use and Claude does not see: sherd key help
 
   install [--at-login]         Set up hooks, the claude shell function, /sherd and the status line
@@ -74,7 +85,7 @@ Usage: sherd [command]
   uninstall                    Remove them
   doctor                       Check the setup
 
-Names are session names or folder names. Without names a command means all sessions.";
+Names are session names, folder names or @groups. Without names a command means all sessions.";
 
 /// Splits arguments into known flags and the rest. Unknown flags are an error, not a name.
 struct Args {
@@ -137,6 +148,27 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
         "model" => bulk(|v| Command { model: Some(v), ..Default::default() }, "the model"),
         "effort" => bulk(|v| Command { effort: Some(v), ..Default::default() }, "the effort level"),
         "send" => bulk(|v| Command { message: Some(v), ..Default::default() }, "the message"),
+        "task" | "tasks" => {
+            let mut a = Args::parse(args, &["--clear"])?;
+            let which = a.first("the session")?;
+            tasks::run(&which, &a.rest.join(" "), a.has("--clear"))
+        }
+        "find" => {
+            let words = args.join(" ");
+            match words.trim().chars().count() {
+                0..=1 => Err("the words to look for are missing".into()),
+                _ => Ok(find::run(&words)),
+            }
+        }
+        "group" => {
+            let mut a = Args::parse(args, &["--none"])?;
+            let name = if a.has("--none") { String::new() } else { a.first("the name of the group")? };
+            if a.rest.is_empty() {
+                return Err("name the sessions, for example: sherd group client-a shop api".into());
+            }
+            println!("{}", groups::put(&bulk::sessions(&a.rest)?, &name)?);
+            Ok(0)
+        }
         "rename" => match args {
             [which, name @ ..] if !name.is_empty() => {
                 let tab = bulk::find_one(which)?;

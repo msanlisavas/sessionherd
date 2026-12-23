@@ -138,8 +138,12 @@ fn parse_git(status: &str, numbers: &str) -> Option<Git> {
     (!g.branch.is_empty()).then_some(g)
 }
 
-/// Output of git, or nothing when it fails or takes too long.
 fn git(cwd: &str, args: &[&str]) -> Option<String> {
+    ask_git(cwd, args, GIT_PATIENCE)
+}
+
+/// Output of git, or nothing when it fails or takes too long.
+pub fn ask_git(cwd: &str, args: &[&str], patience: Duration) -> Option<String> {
     let mut command = Command::new("git");
     // Never in the way of a git command that the session runs at the same time.
     command.arg("--no-optional-locks").args(args).current_dir(cwd);
@@ -157,7 +161,7 @@ fn git(cwd: &str, args: &[&str]) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return reader.join().ok().filter(|_| status.success()),
-            Ok(None) if start.elapsed() < GIT_PATIENCE => sleep(Duration::from_millis(3)),
+            Ok(None) if start.elapsed() < patience => sleep(Duration::from_millis(3)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

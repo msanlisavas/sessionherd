@@ -3,12 +3,12 @@
 use crate::{
     accounts,
     asks::{self, Reply},
-    bulk,
+    bulk, chat,
     closed::{self, Closed},
-    deputy, install, keep, keys, names, paths, record,
+    deputy, flags, groups, install, keep, keys, limits, names, paths, record,
     record::Record,
     repos::{self, tidy, Repo},
-    terminal, update,
+    tasks, terminal, update,
     wrapper::Command,
 };
 use serde::Deserialize;
@@ -24,6 +24,8 @@ pub enum Job {
         effort: Option<String>,
         /// The permission mode.
         mode: Option<String>,
+        /// The account that goes on with the conversation.
+        account: Option<String>,
         message: Option<String>,
         /// Interrupts what the session is doing. Otherwise a working session gets it when it is done.
         #[serde(default)]
@@ -40,6 +42,37 @@ pub enum Job {
     },
     /// Forgets what a working session was going to get.
     Unsend {
+        tab: String,
+    },
+    /// Puts something on the list of a session, which it does when it is done with the rest.
+    AddTask {
+        tab: String,
+        text: String,
+    },
+    /// Puts a task somewhere else in the list, or takes it off.
+    PlaceTask {
+        tab: String,
+        id: u64,
+        to: Option<usize>,
+    },
+    /// Keeps a message to send again, or forgets it.
+    KeepMessage {
+        text: String,
+        keep: bool,
+    },
+    /// Puts conversations in a group, or takes them out if it has no name.
+    Group {
+        sessions: Vec<String>,
+        name: String,
+    },
+    /// What happens when an account has used up its limit.
+    AtLimit {
+        how: String,
+        #[serde(default)]
+        accounts: Vec<String>,
+    },
+    /// A session that reached its limit does not go on by itself.
+    Stay {
         tab: String,
     },
     /// Ends open sessions. Their conversations can be opened again.
@@ -138,11 +171,16 @@ impl Job {
 
     fn work(self) -> Result<String, String> {
         match self {
-            Job::Send { tabs, model, effort, mode: to, message, stop, now } => {
+            Job::Send { tabs, model, effort, mode: to, account, message, stop, now } => {
+                let account = given(account).map(|a| accounts::known(&a)).transpose()?;
+                if let Some(account) = &account {
+                    accounts::can_stand_in(account)?;
+                }
                 let command = Command {
                     model: given(model),
                     effort: given(effort),
                     mode: mode(to)?,
+                    account,
                     message: given(message),
                     stop,
                     now,
@@ -172,6 +210,20 @@ impl Job {
                 Command::discard(&tab);
                 Ok("Taken back".into())
             }
+            Job::AddTask { tab, text } => {
+                let all = bulk::managed();
+                let r = all.iter().find(|r| r.tab == tab).ok_or("that session was closed")?;
+                tasks::add_to(r, &text)?;
+                Ok("On the list".into())
+            }
+            Job::PlaceTask { tab, id, to } => {
+                tasks::place(&tab, id, to)?;
+                Ok(if to.is_some() { "Moved" } else { "Taken off the list" }.into())
+            }
+            Job::KeepMessage { text, keep } => groups::keep_message(&text, keep),
+            Job::Group { sessions, name } => groups::put(&sessions, &name),
+            Job::AtLimit { how, accounts } => limits::choose(&how, &accounts),
+            Job::Stay { tab } => limits::stay(&tab),
             Job::Close { tabs } => {
                 let quit = Command { quit: true, ..Default::default() };
                 let all = bulk::managed().into_iter().filter(|r| tabs.contains(&r.tab));
@@ -185,6 +237,14 @@ impl Job {
                 let mut found = record::cut();
                 found.extend(Closed::default().list(closed::SHOWN));
                 found.retain(|r| tabs.contains(&r.tab));
+                // Older ones than the list shows, from a search.
+                let open = bulk::managed();
+                for id in tabs.iter().filter(|t| flags::is_uuid(t)) {
+                    let known = |all: &[Record]| all.iter().any(|r| r.session_id == *id);
+                    if !known(&found) && !known(&open) {
+                        found.extend(chat::file_of(id).and_then(|path| closed::describe(&path)));
+                    }
+                }
                 if found.is_empty() {
                     return Err("that session is no longer in the list".into());
                 }

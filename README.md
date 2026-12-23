@@ -18,6 +18,10 @@ Use it in the terminal or as a page in your browser. One small program, `sherd`:
 - **Chat with any session**: read the whole conversation, send messages, interrupt it, or write to a closed one to reopen it
 - **Answer without looking for the tab**: allow or deny a command, choose an answer, approve a plan. The same prompt stays open in the terminal, and the first answer counts
 - **See and change the permission mode, model and effort** of one session or many, auto mode included
+- **See what changed**: the files a session has changed, line by line, without opening an editor
+- **Give a session a list of tasks.** It starts the next one when the last is done, and stops at a question
+- **Search all conversations**, also old ones: "in which session did we fix that payment error?"
+- **Save messages** you send often, and put sessions in **groups**, for example by client, to message or change them together
 - **Rename a session** with the pencil next to its name
 - **Do something else meanwhile**: the browser tab names the sessions that need you or are done, and blinks
 - **`Ctrl+K`** goes to any session and does most of this from the keyboard
@@ -75,6 +79,10 @@ The first line is this session: model, context used, git, pull request, folder a
 | See what every session is doing | `sherd` or `sherd status` |
 | Do all of this with buttons, in the browser | `sherd ui` |
 | Let all sessions go on by themselves | `sherd mode auto` |
+| Have a session do several things, one after the other | `sherd task shop "Update the changelog"` |
+| Find a conversation by what was said in it | `sherd find payment error` |
+| Put sessions in a group, and use it like a name | `sherd group client-a shop api`, then `sherd model opus @client-a` |
+| Go on by themselves after a usage limit | `sherd account limit continue`, see [At a usage limit](#at-a-usage-limit) |
 | Rename a session | `sherd rename shop "Checkout redesign"` |
 | Have questions answered while you are away | `sherd away`, then `sherd back` |
 | See which sessions used your limit, and why | `sherd usage`, or `--week` |
@@ -143,6 +151,23 @@ What used your limit in the last 5 hours:
 
 `/usage` in Claude Code shows how much of the limit is left and splits it by skill and plugin; this splits it by session. It is an estimate from the conversations on your computer and list prices.
 
+## At a usage limit
+
+A session that reaches your limit says so in the list, with the time of the reset. What happens next is your choice, under **Accounts** on the page or in a terminal:
+
+| Command | Effect |
+|---|---|
+| `sherd account limit leave` | The default: Claude Code decides. It can wait in the open session and go on after the reset |
+| `sherd account limit continue` | sherd makes sure that the work goes on after the reset, also if the computer slept or the session was restored in the meantime |
+| `sherd account limit switch default work` | The session goes on with the other account at once. With more than two, the one with the most left. If none has anything left, it goes on after its reset |
+
+To switch, sherd copies the conversation to the folder of the other account and opens it there in the same tab. Claude Code has a warning for this moment, which sherd turns off for conversations you let it move. So know what it says: **the other account can then read the whole conversation, and so can its administrators if it belongs to an organization.** An organization can also forbid it, and that still applies.
+
+Only accounts that you name take part, and each needs its own sign-in with a subscription. sherd never sees or stores a login. `sherd account move work shop` moves one session by hand, also back.
+
+> [!NOTE]
+> Anthropic's terms neither allow nor forbid switching between your own accounts at a limit in clear words. That is why this is off until you turn it on.
+
 ## Two accounts
 
 For a work and a personal Claude account on one computer. Add the second one, then say which folder it is for:
@@ -154,7 +179,7 @@ sherd account use work ~/code/firm
 
 From then on `claude` uses the work account in `~/code/firm` and everything below it, and your usual account elsewhere. Sessions come back with the account they were started with. The list, `sherd usage` and the status line say which account a session belongs to when it is not the usual one.
 
-Claude Code keeps each account in a folder of its own, here `~/.claude-work`. Settings, skills and conversations are not shared between accounts. It works for `claude` in a terminal, not in IDEs or the desktop app. If you set `CLAUDE_CONFIG_DIR` yourself, that wins.
+Claude Code keeps each account in a folder of its own, here `~/.claude-work`. Settings, skills and conversations are not shared between accounts, unless you [move one](#at-a-usage-limit). It works for `claude` in a terminal, not in IDEs or the desktop app. If you set `CLAUDE_CONFIG_DIR` yourself, that wins.
 
 ### Subscription or API key
 
@@ -250,6 +275,9 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 
 ## Limits
 
+- Continuing after a usage limit, switching accounts and task lists need the terminal tab of the session to stay open.
+- A task list goes on once nobody has typed for 20 seconds. Text that you typed in that tab but did not send is lost then.
+- "Changes" shows what is different in the git repository. It cannot tell your own changes, or those of another session there, from those of Claude.
 - **macOS is experimental.** It compiles and its tests run in CI, but nobody has used it on a real Mac yet. [Tell us](https://github.com/msanlisavas/sessionherd/issues) how it goes.
 - Restore opens tabs in Windows Terminal, iTerm2, tmux and GNOME Terminal, and windows in Terminal.app. Elsewhere it prints the commands to run.
 - Interrupted sessions are listed for 14 days. "Recently closed" shows the last 10 conversations of the past 7 days, also those that never ran through sherd. They open with the model and permission mode they last had, bypass included.

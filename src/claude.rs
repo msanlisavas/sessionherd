@@ -46,6 +46,13 @@ impl Live {
     }
 }
 
+impl Live {
+    /// At a usage limit Claude Code asks in the terminal how to go on. That is no question of the work.
+    fn status_for(&self, r: &Record) -> Option<Status> {
+        self.status().filter(|s| *s != Status::Waiting || r.limit.is_none())
+    }
+}
+
 fn named(mut l: Live) -> Live {
     l.name = names::of(&l.session_id, l.name);
     l
@@ -82,7 +89,7 @@ pub fn live_of(r: &Record) -> Option<Live> {
 /// The status to go by before ending claude. Another hook can keep a session working after its Stop
 /// event, so claude's own "busy" counts however old it is.
 pub fn status_now(r: &Record) -> Status {
-    match live_of(r).and_then(|l| l.status()) {
+    match live_of(r).and_then(|l| l.status_for(r)) {
         Some(s @ (Status::Working | Status::Waiting)) => s,
         Some(Status::Background) if r.status == Status::Idle => Status::Background,
         _ => r.status,
@@ -111,8 +118,14 @@ pub fn file_of(r: &Record) -> Option<PathBuf> {
         .filter_map(|d| fs::read_dir(d.join("projects")).ok())
         .flatten()
         .flatten()
-        .map(|d| d.path().join(&file))
-        .find(|p| p.is_file())
+        .filter_map(|d| {
+            let path = d.path().join(&file);
+            let about = fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            Some((about.modified().ok(), path))
+        })
+        // An account that another one took over from keeps an older copy.
+        .max()
+        .map(|(_, path)| path)
 }
 
 /// How to start claude.
@@ -180,7 +193,8 @@ fn find_file() -> Option<PathBuf> {
     dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
-fn text_of(entry: &Value) -> Option<(&str, String)> {
+/// What this entry holds of what was said: `user` or `assistant`, and the text.
+pub fn text_of(entry: &Value) -> Option<(&str, String)> {
     let kind = entry["type"].as_str()?;
     if !matches!(kind, "user" | "assistant") || entry["isSidechain"] == true || entry["isMeta"] == true {
         return None;
@@ -255,8 +269,10 @@ pub fn apply(live: &Live, r: &mut Record) -> bool {
         r.name = live.name.clone();
         changed = true;
     }
-    if let Some(status) = live.status() {
+    if let Some(status) = live.status_for(r) {
         if status != r.status && live.status_updated_at > r.status_at {
+            // The hook for a normal end comes too, and takes this back.
+            r.halted |= r.status == Status::Working && status == Status::Idle;
             r.set_status(status);
             // Also when the hooks do not run, as with --bare.
             r.prompted |= status == Status::Working;
@@ -277,6 +293,17 @@ mod tests {
         assert!(asks("Which one?\n- A\n- B"));
         assert!(!asks("Why did it fail? A typo.\n\nFixed and tested."));
         assert!(!asks(""));
+    }
+
+    #[test]
+    fn the_menu_at_a_limit_is_no_question() {
+        let live = Live { status: "waiting".into(), status_updated_at: 5, ..Default::default() };
+        let mut r = Record { limit: Some(Default::default()), ..Default::default() };
+        apply(&live, &mut r);
+        assert_eq!(r.status, Status::Idle);
+        r.limit = None;
+        apply(&live, &mut r);
+        assert_eq!(r.status, Status::Waiting);
     }
 
     #[test]

@@ -1508,3 +1508,214 @@ fn the_page_knows_the_model_and_effort_of_every_session() {
     line.wait().unwrap();
     shows("claude-sonnet-5-6", "low");
 }
+
+fn seconds_from_now(s: u64) -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + s
+}
+
+/// Starts a session that follows up on its own after a moment.
+fn start_quick(w: &mut World, fake: &str) {
+    let mut c = w.command(fake, &["run"]);
+    c.env("SESSIONHERD_SETTLED_MS", "300").env("SESSIONHERD_GRACE_MS", "100").env_remove("CLAUDE_CONFIG_DIR");
+    let child = c.stdout(Stdio::null()).spawn().unwrap();
+    w.started.push(child);
+    w.ready(fake, 1);
+}
+
+fn at_limit(w: &World, value: Value) {
+    let file = w.root.join("state").join("config.json");
+    let mut config: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    config["at_limit"] = value;
+    fs::write(file, config.to_string()).unwrap();
+}
+
+#[test]
+fn a_session_goes_on_after_the_reset_if_the_user_chose_that() {
+    let mut w = World::new("reset");
+    start_quick(&mut w, "a");
+    w.tell("a", "prompt long job");
+    let until_then = seconds_from_now(4);
+    w.tell("a", &format!("limit {until_then}"));
+    assert_eq!(w.session()["limit"]["until"], until_then);
+    // Nobody has chosen anything: it stays, also after the reset.
+    sleep(Duration::from_secs(6));
+    assert_eq!(w.launches("a").len(), 1);
+    at_limit(&w, json!({"do": "continue"}));
+    w.ready("a", 2);
+    let last = w.launches("a").pop().unwrap();
+    assert!(
+        last.contains(&"--resume".into()) && last.last().unwrap().contains("continue the unfinished work")
+    );
+    assert!(w.session()["limit"].is_null());
+    sleep(Duration::from_secs(2));
+    assert_eq!(w.launches("a").len(), 2, "once is enough");
+}
+
+#[test]
+fn another_account_goes_on_with_the_conversation() {
+    let mut w = World::new("switch");
+    let home = w.root.join("home");
+    let two = home.join(".claude-two");
+    for (dir, about) in
+        [(home.join(".claude"), home.join(".claude.json")), (two.clone(), two.join(".claude.json"))]
+    {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(about, json!({"oauthAccount": {"emailAddress": "me@example.com"}}).to_string()).unwrap();
+    }
+    // As the session sees it: the temporary folder of a Mac is a link. The folder above is trusted.
+    let root = if cfg!(windows) { w.root.clone() } else { fs::canonicalize(&w.root).unwrap() };
+    let cwd = root.to_string_lossy().into_owned();
+    let trusted = json!({"oauthAccount": {}, "projects": {cwd.clone(): {"hasTrustDialogAccepted": true}}});
+    fs::write(home.join(".claude.json"), trusted.to_string()).unwrap();
+    let config = json!({
+        "check_updates": false,
+        "accounts": {"two": {"dir": two, "projects": [], "pays": "subscription"}},
+        "at_limit": {"do": "switch", "accounts": ["default", "two"]},
+    });
+    fs::write(w.root.join("state").join("config.json"), config.to_string()).unwrap();
+    // A file in the way: it cannot be copied. The session stays, and does not try again and again.
+    fs::write(two.join("projects"), "").unwrap();
+    start_quick(&mut w, "b");
+    w.tell("b", "prompt long job");
+    w.tell("b", &format!("limit {}", seconds_from_now(3600)));
+    w.ready("b", 2);
+    sleep(Duration::from_secs(4));
+    assert_eq!(w.launches("b").len(), 2);
+    assert!(!w.session()["limit"].is_null() && w.log("b").matches("config default").count() == 2);
+    w.order("b", "exit");
+    until("it is gone", || records(&w.root).is_empty());
+    fs::remove_file(two.join("projects")).unwrap();
+    fs::remove_dir_all(w.root.join("state").join("reached")).unwrap();
+    start_quick(&mut w, "a");
+    w.tell("a", "prompt long job");
+    let id = w.session()["session_id"].as_str().unwrap().to_string();
+    let history = home.join(".claude").join("file-history").join(&id);
+    fs::create_dir_all(&history).unwrap();
+    fs::write(history.join("x@v1"), "before").unwrap();
+    w.tell("a", &format!("limit {}", seconds_from_now(3600)));
+    w.ready("a", 2);
+    let configs: Vec<String> =
+        w.log("a").lines().filter_map(|l| l.strip_prefix("config ")).map(String::from).collect();
+    assert!(configs[0] == "default" && configs[1].ends_with(".claude-two"), "{configs:?}");
+    assert_eq!(w.log("a").matches("no account dialog").count(), 1);
+    assert!(has(&w.launches("a")[1], ["--resume", &id]));
+    let copy = two.join("projects").join("fake-project").join(format!("{id}.jsonl"));
+    assert!(
+        copy.is_file() && home.join(".claude/projects/fake-project").join(format!("{id}.jsonl")).is_file()
+    );
+    assert_eq!(fs::read_to_string(two.join("file-history").join(&id).join("x@v1")).unwrap(), "before");
+    let known: Value = serde_json::from_str(&fs::read_to_string(two.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(known["projects"][&cwd]["hasTrustDialogAccepted"], true);
+    assert_eq!(known["oauthAccount"]["emailAddress"], "me@example.com", "its login stays its own");
+
+    // Now both have reached it: nothing is left but to wait, and no going back and forth.
+    w.tell("a", &format!("limit {}", seconds_from_now(3600)));
+    sleep(Duration::from_secs(3));
+    assert_eq!(w.launches("a").len(), 2);
+    assert_eq!(w.sessions().len(), 1);
+}
+
+#[test]
+fn tasks_are_done_one_after_the_other_until_a_question() {
+    let mut w = World::new("tasks");
+    start_quick(&mut w, "a");
+    w.tell("a", "prompt first");
+    let tab = w.session()["tab"].as_str().unwrap().to_string();
+    for text in ["second", "third"] {
+        let (code, out) = w.sherd(&["task", "my work; ö", text]);
+        assert_eq!(code, 0, "{out}");
+    }
+    sleep(Duration::from_secs(4));
+    assert_eq!(w.launches("a").len(), 1, "it is still working");
+    w.tell("a", "stop Which one do you want?");
+    sleep(Duration::from_secs(4));
+    assert_eq!(w.launches("a").len(), 1, "a question is for the user");
+    w.tell("a", "prompt the blue one");
+    w.tell("a", "stop Done.");
+    // The stand-in is done with a message at once.
+    w.ready("a", 3);
+    let said: Vec<String> = w.launches("a").iter().skip(1).map(|a| a.last().unwrap().clone()).collect();
+    assert_eq!(said, ["second", "third"]);
+    let list = |name: &str| w.root.join("state").join("tasks").join(format!("{name}.json"));
+    assert!(!list(&tab).exists());
+
+    // Stopping it is not the same as being done, and closing it does not lose the list.
+    w.tell("a", "prompt a mistake");
+    assert_eq!(w.sherd(&["task", "my work; ö", "fourth"]).0, 0);
+    let mut page = Page::new(&w);
+    page.enter();
+    page.run(json!({"do": "send", "tabs": [tab], "stop": true, "now": true}));
+    w.ready("a", 4);
+    sleep(Duration::from_secs(4));
+    assert_eq!(w.launches("a").len(), 4);
+    let id = w.session()["session_id"].as_str().unwrap().to_string();
+    w.order("a", "exit");
+    until("the list is kept", || list(&id).exists());
+}
+
+#[test]
+fn a_group_stands_for_its_sessions() {
+    let mut w = World::new("groups");
+    w.start("a", &["run"]);
+    w.start("b", &["run"]);
+    w.ready("a", 1);
+    w.ready("b", 1);
+    for fake in ["a", "b"] {
+        w.tell(fake, "prompt x");
+        w.tell(fake, "stop Done.");
+    }
+    let mut page = Page::new(&w);
+    page.enter();
+    let one = w.sessions()[0].clone();
+    let session = one["session_id"].as_str().unwrap();
+    assert!(page.run(json!({"do": "group", "sessions": [session], "name": "Client A"})).contains("Client A"));
+    assert!(w.sherd(&["restart", "@nobody", "--yes"]).1.contains("no session"));
+    let (code, text) = w.sherd(&["model", "opus", "@client a", "--yes"]);
+    assert_eq!(code, 0, "{text}");
+    until("one of them restarts", || w.launches("a").len() + w.launches("b").len() == 3);
+    sleep(Duration::from_secs(1));
+    assert_eq!(w.launches("a").len() + w.launches("b").len(), 3);
+}
+
+#[test]
+fn the_page_searches_and_shows_changes() {
+    let mut w = World::new("changes");
+    let folder = w.root.join("my work; ö");
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(["-c", "user.name=x", "-c", "user.email=x@example.com", "-c", "core.autocrlf=false"]);
+        assert!(c.args(args).current_dir(&folder).stdout(Stdio::null()).status().unwrap().success());
+    };
+    git(&["init", "-q"]);
+    fs::write(folder.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    w.start("a", &["run"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt x");
+    fs::write(folder.join("a.txt"), "one\n2\n").unwrap();
+    fs::write(folder.join("ünew.txt"), "hello\n").unwrap();
+    let tab = w.session()["tab"].as_str().unwrap().to_string();
+    let id = "11111111-2222-4333-8444-555555555555";
+    let project = w.root.join("claude").join("projects").join("p");
+    fs::create_dir_all(&project).unwrap();
+    let said = json!({"type": "user", "cwd": folder, "timestamp": "2026-12-01T00:00:00.000Z",
+                      "message": {"content": "The payment error is back & 100% sure"}});
+    fs::write(project.join(format!("{id}.jsonl")), format!("{said}\n")).unwrap();
+    let mut page = Page::new(&w);
+    page.enter();
+    // The page ends without somebody who looks at it.
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let changes = page.ask(&format!("GET /data?changes={tab}"), Value::Null);
+    let files = changes["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{changes}");
+    assert_eq!(
+        (&files[0]["path"], &files[0]["added"], &files[0]["removed"]),
+        (&json!("a.txt"), &json!(1), &json!(1))
+    );
+    assert_eq!(files[0]["lines"].as_array().unwrap()[1..], [json!(" one"), json!("-two"), json!("+2")]);
+    assert_eq!((&files[1]["path"], &files[1]["lines"][0]), (&json!("ünew.txt"), &json!("+hello")));
+    let found = page.ask("GET /data?find=ERROR%20100%25", Value::Null);
+    assert_eq!(found["found"][0]["session"], id, "{found}");
+    assert_eq!(found["found"][0]["hit"], "error");
+}
