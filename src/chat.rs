@@ -2,6 +2,7 @@
 use crate::{
     claude, closed, flags,
     record::{self, Record},
+    statusline::Used,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -198,18 +199,35 @@ pub fn read(path: &Path, want: Want) -> io::Result<Part> {
     }
 }
 
-/// What was said or done last, for a conversation that goes on.
-pub fn last(path: &Path) -> Option<Value> {
-    let mut file = File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
-    let (_, bytes) = lines(&mut file, size.saturating_sub(GLANCE), size).ok()?;
+/// What was said or done last, and what the last answer was made with.
+pub fn last(path: &Path) -> (Option<Value>, Option<Used>) {
+    let (item, used) = end(path, GLANCE);
+    // Pictures and long output can be all that is there.
+    let used = used.or_else(|| end(path, 32 * GLANCE).1);
+    (item, used)
+}
+
+fn end(path: &Path, much: u64) -> (Option<Value>, Option<Used>) {
+    let Ok(bytes) = File::open(path).and_then(|mut file| {
+        let size = file.metadata()?.len();
+        Ok(lines(&mut file, size.saturating_sub(much), size)?.1)
+    }) else {
+        return (None, None);
+    };
     let mut part = Part::default();
+    let mut used = None;
     for line in bytes.split(|b| *b == b'\n') {
         if let Ok(entry) = serde_json::from_slice::<Value>(line) {
             read_entry(&entry, &mut part);
+            let text = |v: &Value| v.as_str().filter(|t| !t.starts_with('<')).map(str::to_string);
+            let model = text(&entry["message"]["model"]).filter(|_| entry["isSidechain"] != true);
+            if model.is_some() && entry["type"] == "assistant" {
+                used = Some(Used { model, effort: text(&entry["effort"]) });
+            }
         }
     }
-    part.items.into_iter().rfind(|i| matches!(i["kind"].as_str(), Some("you" | "claude" | "tool")))
+    let shown = |i: &Value| matches!(i["kind"].as_str(), Some("you" | "claude" | "tool"));
+    (part.items.into_iter().rfind(shown), used)
 }
 
 /// The file of a conversation. `tab` is what the page knows a session by: a tab, or a conversation without one.
@@ -258,7 +276,7 @@ mod tests {
         assert_eq!(part.items[4]["text"], "/compact");
         assert_eq!((part.items[3]["failed"].as_bool(), part.tokens), (Some(true), Some(100)));
         assert!(part.items[2]["input"]["command"].as_str().unwrap().len() < 5000);
-        assert_eq!(last(&path).unwrap()["text"], "/compact");
+        assert_eq!(last(&path).0.unwrap()["text"], "/compact");
         assert_eq!((part.from, part.to), (0, all.len() as u64), "the half line waits");
 
         fs::write(&path, format!("{all}{first}")).unwrap();

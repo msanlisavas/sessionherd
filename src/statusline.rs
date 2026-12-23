@@ -378,6 +378,52 @@ fn limits_dir() -> PathBuf {
 }
 
 /// Only the status line is told how much of the limits is used. The browser page shows it too.
+/// The model and effort level that a session uses.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Used {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+const USED_AGAIN: Duration = Duration::from_secs(60);
+
+fn used_file(session: &str) -> PathBuf {
+    paths::state().join("used").join(format!("{session}.json"))
+}
+
+fn age(path: &Path) -> Option<Duration> {
+    fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()
+}
+
+fn keep_used(v: &Value) {
+    let text = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
+    let new = Used { model: text("/model/id"), effort: text("/effort/level") };
+    let session = text("/session_id").filter(|s| crate::flags::is_uuid(s));
+    let Some(session) = session.filter(|_| new.model.is_some()) else {
+        return;
+    };
+    let path = used_file(&session);
+    if age(&path).is_some_and(|a| a < USED_AGAIN) && paths::read_json(&path).as_ref() == Some(&new) {
+        return;
+    }
+    if !path.exists() {
+        for e in fs::read_dir(path.with_file_name("")).into_iter().flatten().flatten() {
+            if age(&e.path()).is_some_and(|a| a > Duration::from_secs(30 * 86_400)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let _ = paths::write_json(&path, &new);
+}
+
+/// What an open session told its status line, unless it has stopped telling.
+pub fn used(session: &str) -> Option<Used> {
+    let path = used_file(session);
+    age(&path).filter(|a| *a < 3 * USED_AGAIN)?;
+    paths::read_json(&path)
+}
+
 fn keep_limits(v: &Value) {
     let limits = &v["rate_limits"];
     if !limits.is_object() {
@@ -419,6 +465,7 @@ pub fn run() {
     // Claude Code needs four columns itself.
     let width = columns.saturating_sub(4).max(20);
     keep_limits(&v);
+    keep_used(&v);
     let color = env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let cwd = v.pointer("/workspace/current_dir").and_then(Value::as_str).unwrap_or(".");
     let (git, herd) = thread::scope(|s| {

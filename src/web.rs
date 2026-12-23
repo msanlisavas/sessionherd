@@ -275,7 +275,14 @@ impl Server {
 }
 
 /// What each tab did last, and how long its conversation was then.
-type Glances = HashMap<String, (u64, Option<Value>)>;
+type Glances = HashMap<String, Glance>;
+
+#[derive(Default)]
+struct Glance {
+    size: u64,
+    last: Option<Value>,
+    used: Option<statusline::Used>,
+}
 
 /// Hooks and the command line have different names for the first one.
 fn mode_of(r: &Record) -> &str {
@@ -317,22 +324,29 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             .collect();
         let live = matches!(group, "needs" | "open");
         let file = live.then(|| claude::file_of(r)).flatten().unwrap_or_default();
-        let size = live.then(|| fs::metadata(&file).map(|m| m.len()).unwrap_or_default());
-        let doing = (r.status == Status::Working && live).then(|| {
-            let known = glances.entry(r.tab.clone()).or_default();
-            if Some(known.0) != size {
-                *known = (size.unwrap_or_default(), chat::last(&file));
-            }
-            known.1.clone()
-        });
+        let size = fs::metadata(&file).map(|m| m.len()).unwrap_or_default();
+        let known = glances.entry(r.tab.clone()).or_default();
+        if known.size != size {
+            let (last, used) = chat::last(&file);
+            *known = Glance { size, last, used: used.or(known.used.take()) };
+        }
+        let told = statusline::used(&r.session_id).filter(|_| live).unwrap_or_default();
+        let answered = known.used.clone().unwrap_or_default();
+        // One that was just chosen is not in use yet. "opus" was chosen, and claude-opus-5-6 is in use.
+        let model = match (&r.model, told.model.or(answered.model)) {
+            (Some(chosen), Some(used)) if !used.contains(chosen.as_str()) => Some(chosen.clone()),
+            (chosen, used) => used.or(chosen.clone()),
+        };
+        let effort = told.effort.or(r.effort.clone()).or(answered.effort);
+        let doing = known.last.clone().filter(|_| r.status == Status::Working && live);
         json!({
             "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
             "title": r.title(), "name": r.name, "account": accounts::name_of(r.config_dir.as_deref()),
             "text": text, "status": r.status, "at": r.status_at,
-            "model": r.model, "effort": r.effort, "mode": mode_of(r),
+            "model": model, "effort": effort, "mode": mode_of(r),
             "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
             // Grows with the conversation.
-            "size": size, "doing": doing,
+            "size": live.then_some(size), "doing": doing,
             "resume": r.resume_command(),
             "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).filter(|_| live),
             "message": r.error.as_ref().or(r.question.as_ref()).unwrap_or(&r.last_message),

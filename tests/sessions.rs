@@ -1476,3 +1476,35 @@ fn a_conversation_is_found_when_claude_names_the_wrong_file() {
     let noted = records(&w.root)[0]["transcript"].as_str().unwrap().to_string();
     assert!(Path::new(&noted).is_file(), "the next event repairs it: {noted}");
 }
+
+#[test]
+fn the_page_knows_the_model_and_effort_of_every_session() {
+    let mut w = World::new("used");
+    w.start("a", &["run"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt go");
+    let id = records(&w.root)[0]["session_id"].as_str().unwrap().to_string();
+    let answer = |model: &str| json!({"type": "assistant", "effort": "xhigh", "message": {"model": model, "content": []}});
+    conversation(&w, &id, &[answer("claude-opus-5-6"), answer("<synthetic>")]);
+    let mut page = Page::new(&w);
+    page.enter();
+    let mut events = BufReader::new(page.connect("GET /events", &page.headers(), ""));
+    let mut shows = |model: &str, effort: &str| {
+        until(model, || {
+            let mut line = String::new();
+            events.read_line(&mut line).unwrap();
+            let state: Value = serde_json::from_str(&line).unwrap_or_default();
+            let s = &state["sessions"][0];
+            s["model"] == model && s["effort"] == effort
+        });
+    };
+    shows("claude-opus-5-6", "xhigh");
+
+    // The status line knows it before the next answer.
+    let mut line =
+        w.command("cli", &["statusline"]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let input = json!({"session_id": id, "model": {"id": "claude-sonnet-5-6"}, "effort": {"level": "low"}});
+    line.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    line.wait().unwrap();
+    shows("claude-sonnet-5-6", "low");
+}
