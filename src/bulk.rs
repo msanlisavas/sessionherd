@@ -108,6 +108,7 @@ fn confirmed(yes: bool) -> bool {
 pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
     Some(match r.status {
         Status::Waiting => return None,
+        _ if command.stop => "now",
         Status::Working => "working, will be done later",
         Status::Background if !command.force => {
             "background command running, will be done later (--force ends it)"
@@ -116,6 +117,17 @@ pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
             "has a scheduled wakeup, will be done later (--force drops it)"
         }
         _ => "now",
+    })
+}
+
+/// A tab goes on with the sherd it was started with, and older ones would only restart the session.
+pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
+    let old = targets.iter().filter(|r| r.wrapper_version.is_empty()).count();
+    let new = command.mode.is_some() || command.stop;
+    (new && old > 0).then(|| {
+        format!(
+            "{old} of these sessions began with an older sherd. Close and reopen them once, then this works"
+        )
     })
 }
 
@@ -130,8 +142,13 @@ pub fn send_to(targets: &[Record], command: &Command) -> String {
             Some(_) => later += 1,
         }
     }
+    let now_doing = match command {
+        Command { message: Some(_), .. } => "getting your message now",
+        Command { stop: true, .. } => "stopped",
+        _ => "restarting now",
+    };
     let parts = [
-        (now, if command.message.is_some() { "getting your message now" } else { "restarting now" }),
+        (now, now_doing),
         (later, "will follow once idle"),
         (asking, "skipped, waiting for your answer"),
         (failed, "could not be reached"),
@@ -175,6 +192,10 @@ pub fn send(names: &[String], command: Command, yes: bool) -> i32 {
     if targets.is_empty() {
         println!("No running sessions. Sessions appear here once they are started through sherd.");
         return 0;
+    }
+    if let Some(error) = too_old(&targets, &command) {
+        eprintln!("sherd: {error}");
+        return 1;
     }
     for r in &targets {
         println!("  {}", row(r, plan(r, &command).unwrap_or("waiting for your answer, skipped")));
@@ -368,6 +389,15 @@ mod tests {
         assert!(plan(&r("a", Status::Working), &c).unwrap().contains("later"));
         assert!(plan(&r("a", Status::Background), &c).unwrap().contains("later"));
         assert_eq!(plan(&r("a", Status::Background), &Command { force: true, ..c }), Some("now"));
+    }
+
+    #[test]
+    fn older_tabs_are_not_restarted_for_nothing() {
+        let old = [r("a", Status::Idle)];
+        let new = [Record { wrapper_version: "0.3.0".into(), ..old[0].clone() }];
+        let mode = Command { mode: Some("auto".into()), ..Default::default() };
+        assert!(too_old(&old, &mode).is_some() && too_old(&new, &mode).is_none());
+        assert!(too_old(&old, &Command { model: Some("opus".into()), ..Default::default() }).is_none());
     }
 
     #[test]

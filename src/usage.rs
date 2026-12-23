@@ -289,6 +289,8 @@ pub struct Shares {
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Share {
+    /// The conversation.
+    pub id: String,
     /// From 0 to 100.
     pub share: f64,
     pub folder: String,
@@ -334,6 +336,7 @@ fn shares(sessions: &HashMap<PathBuf, Session>, open: &[String]) -> Option<Share
         .into_iter()
         .map(|(s, r)| Share {
             share: 100.0 * s.cost.total() / all,
+            id: r.session_id.clone(),
             folder: r.folder(),
             title: r.title(),
             open: open.contains(&r.session_id),

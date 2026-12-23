@@ -88,6 +88,12 @@ fn main() {
                 "PreToolUse",
                 json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": text}]}}),
             ),
+            // The hook waits until somebody answers, while the session goes on listening.
+            "permit" => {
+                let (dir, id, input) =
+                    (dir.clone(), id.clone(), serde_json::from_str::<Value>(text).unwrap());
+                std::thread::spawn(move || hook(&dir, &id, "PermissionRequest", input));
+            }
             "edit" => hook(
                 &dir,
                 &id,

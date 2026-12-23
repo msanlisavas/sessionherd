@@ -526,26 +526,31 @@ pub fn away(rules: Option<&str>, model: Option<&str>) -> i32 {
         ..Default::default()
     };
     let code = wrapper::start(&program, record, &args);
-    report();
+    print!("{}", report());
     code
 }
 
 /// `sherd back`: ends away mode, closes the deputy and prints the report here.
 pub fn back() -> i32 {
-    let Some(away) = current() else {
-        println!("Away mode is off.");
-        report();
-        return 0;
-    };
-    let _ = Command { quit: true, ..Default::default() }.send(&away.tab);
-    report();
+    print!("{}", end());
     0
 }
 
-/// Prints what happened since away mode started, held questions first, and forgets that it was on.
-fn report() {
+/// Ends away mode and says what happened.
+pub fn end() -> String {
+    match current() {
+        Some(away) => {
+            let _ = Command { quit: true, ..Default::default() }.send(&away.tab);
+            report()
+        }
+        None => format!("Away mode is off.\n{}", report()),
+    }
+}
+
+/// What happened since away mode started, held questions first, and forgets that it was on.
+fn report() -> String {
     let Some(away) = read_json::<Away>(&away_file()) else {
-        return;
+        return String::new();
     };
     let _ = fs::remove_file(away_file());
     for item in items() {
@@ -561,7 +566,7 @@ fn report() {
         .filter(|e: &Entry| e.at >= away.started)
         .collect();
     let _ = fs::remove_dir_all(dir().join("items"));
-    print!("{}", format_report(&entries));
+    format_report(&entries)
 }
 
 fn format_report(entries: &[Entry]) -> String {

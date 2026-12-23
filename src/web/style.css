@@ -1,0 +1,63 @@
+/* The source of app.css. CONTRIBUTING.md says how to build it. */
+@import "tailwindcss" source(none);
+@source "./app.js";
+
+@theme {
+  --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --color-page: var(--page);
+  --color-side: var(--side);
+  --color-soft: var(--soft);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-dim: var(--dim);
+  --color-need: var(--need);
+  --color-busy: var(--busy);
+  --color-bad: var(--bad);
+  --color-good: var(--good);
+}
+
+:root {
+  --page: #fff; --side: #fafafa; --soft: #f4f4f5; --line: #e6e6e8; --ink: #0c0c0d; --dim: #6b6b73;
+  --need: #c2410c; --busy: #2563eb; --bad: #c81e1e; --good: #15803d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101012; --side: #17171a; --soft: #222226; --line: #2d2d32; --ink: #f4f4f5; --dim: #a0a0a9;
+    --need: #fb923c; --busy: #7aa7ff; --bad: #f87171; --good: #4ade80;
+  }
+}
+
+@layer base {
+  html { font-size: 15px; }
+  body { @apply bg-page text-ink font-sans antialiased; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: .45; }
+  :focus-visible { outline: 2px solid var(--busy); outline-offset: 2px; }
+  textarea:focus-visible, input[type=text]:focus-visible, input[type=password]:focus-visible { outline: none; }
+  * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+}
+
+@layer components {
+  .btn { @apply inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full border border-line bg-page px-3.5 text-sm font-medium whitespace-nowrap hover:bg-soft; }
+  .btn-main { @apply border-ink bg-ink text-page hover:bg-ink hover:opacity-85; }
+  .btn-bad { @apply text-bad; }
+  .btn-sm { @apply h-8 px-3 text-[.85rem]; }
+  .icon { @apply inline-flex size-8 shrink-0 items-center justify-center rounded-full text-dim hover:bg-soft hover:text-ink; }
+  .pick { @apply inline-flex h-7 max-w-40 items-center gap-1 rounded-full px-2.5 text-[.82rem] text-dim hover:bg-soft hover:text-ink; }
+  .card { @apply rounded-2xl border border-line bg-page; }
+  .field { @apply h-10 w-full rounded-xl border border-line bg-page px-3 placeholder:text-dim focus:border-ink; }
+  .md > * + * { @apply mt-3; }
+  .md h3 { @apply font-semibold; }
+  .md ul { @apply list-disc pl-5; }
+  .md ol { @apply list-decimal pl-5; }
+  .md li + li { @apply mt-1; }
+  .md code { @apply rounded-md bg-soft px-1 py-0.5 font-mono text-[.86em]; }
+  .md pre { @apply overflow-x-auto rounded-xl bg-soft p-3 font-mono text-[.82rem] leading-relaxed; }
+  .md pre code { @apply bg-transparent p-0 text-[1em]; }
+  .md a { @apply underline underline-offset-2; }
+  .md blockquote { @apply border-l-2 border-line pl-3 text-dim; }
+  .md table { @apply block overflow-x-auto text-sm; }
+  .md th, .md td { @apply border-b border-line py-1.5 pr-5 text-left align-top; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }

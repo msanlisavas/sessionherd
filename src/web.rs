@@ -2,20 +2,24 @@
 //! is open. Whoever can talk to it can give orders to sessions, so it only listens on this computer, only
 //! answers the page it opened itself, and never tells what a saved key is.
 use crate::{
-    accounts, bulk,
+    accounts, asks, bulk,
+    chat::{self, Want},
+    deputy,
     jobs::Job,
     keep, keys, paths,
     record::{Record, Status},
-    repos, sys, terminal,
+    repos, statusline, sys, terminal,
     ui::{App, Kind, Row},
     usage, view,
     wrapper::Command,
 };
 use serde_json::{json, Value};
 use std::{
-    env,
+    collections::HashMap,
+    env, fs,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
     process::{self, Stdio},
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, sleep},
@@ -25,6 +29,7 @@ use std::{
 const HTML: &str = include_str!("web/index.html");
 const CSS: &str = include_str!("web/app.css");
 const SCRIPT: &str = include_str!("web/app.js");
+const PREACT: &str = include_str!("web/preact.js");
 
 /// Nothing from elsewhere, no text that turns into a script, and no other page around this one.
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -150,6 +155,7 @@ impl Server {
             ("GET", "/") => return reply(stream, "200 OK", "text/html", HTML),
             ("GET", "/app.css") => return reply(stream, "200 OK", "text/css", CSS),
             ("GET", "/app.js") => return reply(stream, "200 OK", "text/javascript", SCRIPT),
+            ("GET", "/preact.js") => return reply(stream, "200 OK", "text/javascript", PREACT),
             ("POST", "/enter") => {
                 let given = String::from_utf8_lossy(&r.body).into_owned();
                 let mut shared = self.shared();
@@ -219,11 +225,12 @@ impl Server {
     /// Looks what the sessions do, as long as somebody looks at the page.
     fn watch(&self) {
         let mut app = App::for_page();
+        let mut glances = Glances::new();
         loop {
             let shared = self.shared();
             drop(self.changed.wait_while(shared, |s| s.pages == 0).unwrap_or_else(PoisonError::into_inner));
             app.load();
-            let text = state(&app).to_string();
+            let text = state(&app, &mut glances).to_string();
             let mut shared = self.shared();
             if shared.text != text {
                 shared.text = text;
@@ -243,16 +250,66 @@ impl Server {
     }
 }
 
+/// What each tab did last, and how long its conversation was then.
+type Glances = HashMap<String, (u64, Option<Value>)>;
+
+/// Hooks and the command line have different names for the first one.
+fn mode_of(r: &Record) -> &str {
+    let bypass = r.args.iter().any(|a| a == "--dangerously-skip-permissions");
+    match r.permission_mode.as_deref() {
+        Some("default") => "manual",
+        Some(mode) => mode,
+        None if bypass => "bypassPermissions",
+        None => "",
+    }
+}
+
+/// `chat=<tab>`, and `&since=` or `&before=` with a place in its file.
+fn conversation(what: &str) -> Option<Value> {
+    let mut parts = what.split('&');
+    let tab = parts.next()?;
+    let want = match parts.next().and_then(|p| p.split_once('=')) {
+        None => Want::End,
+        Some(("since", n)) => Want::Since(n.parse().ok()?),
+        Some(("before", n)) => Want::Before(n.parse().ok()?),
+        Some(_) => return None,
+    };
+    // A session that was just started has no file yet.
+    let part = chat::file_of(tab).and_then(|path| chat::read(&path, want).ok()).unwrap_or_default();
+    Some(json!(part))
+}
+
 /// The sessions as the page shows them, in the order of the screen.
-fn state(app: &App) -> Value {
-    let one = |r: &Record, group: &str, text: String| {
+fn state(app: &App, glances: &mut Glances) -> Value {
+    let mut asks = asks::open();
+    let mut one = |r: &Record, group: &str, text: String| {
+        let (own, others) = std::mem::take(&mut asks).into_iter().partition::<Vec<_>, _>(|a| a.tab == r.tab);
+        asks = others;
+        let asks: Vec<Value> = own
+            .iter()
+            .map(
+                |a| json!({"id": a.id, "tool": a.tool, "input": chat::trimmed(&a.input), "always": a.always}),
+            )
+            .collect();
+        let live = matches!(group, "needs" | "open");
+        let size = live.then(|| fs::metadata(&r.transcript).map(|m| m.len()).unwrap_or_default());
+        let doing = (r.status == Status::Working && live).then(|| {
+            let known = glances.entry(r.tab.clone()).or_default();
+            if Some(known.0) != size {
+                *known = (size.unwrap_or_default(), chat::last(Path::new(&r.transcript)));
+            }
+            known.1.clone()
+        });
         json!({
-            "tab": r.tab, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
+            "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
             "title": r.title(), "account": accounts::name_of(r.config_dir.as_deref()),
             "text": text, "status": r.status, "at": r.status_at,
-            "model": r.model, "effort": r.effort,
-            "locked": r.status == Status::Waiting, "asking": r.asking,
-            "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).is_some(),
+            "model": r.model, "effort": r.effort, "mode": mode_of(r),
+            "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
+            // Grows with the conversation.
+            "size": size, "doing": doing,
+            "resume": r.resume_command(),
+            "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).filter(|_| live),
             "message": r.error.as_ref().or(r.question.as_ref()).unwrap_or(&r.last_message),
         })
     };
@@ -265,7 +322,7 @@ fn state(app: &App) -> Value {
             Row::Cut(r) => Some(one(r, "cut", bulk::cut_label(r))),
             Row::Closed(r) => Some(one(r, "closed", String::new())),
             Row::Outside(l) => Some(json!({
-                "tab": format!("pid {}", l.pid), "group": "outside", "title": l.name,
+                "tab": l.session_id, "session": l.session_id, "group": "outside", "title": l.name,
                 "folder": Record { cwd: l.cwd.clone(), ..Default::default() }.folder(),
                 "place": paths::with_tilde(&l.cwd),
             })),
@@ -274,13 +331,16 @@ fn state(app: &App) -> Value {
         .collect();
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
-        "models": Kind::Model.options(), "efforts": Kind::Effort.options(),
+        "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
         "version": env!("CARGO_PKG_VERSION"),
     })
 }
 
 /// What the other parts of the page ask for when they are opened.
 fn data(what: &str) -> Option<Value> {
+    if let Some(what) = what.strip_prefix("chat=") {
+        return conversation(what);
+    }
     Some(match what {
         "usage" => json!(usage::overview(5)),
         "week" => json!(usage::overview(7 * 24)),
@@ -306,6 +366,10 @@ fn data(what: &str) -> Option<Value> {
                 .map(|k| json!({"name": keep::named(k.days), "kept": k}))
                 .collect();
             json!({"accounts": all, "options": options})
+        }
+        "away" => {
+            let rules = fs::read_to_string(deputy::rules_file());
+            json!({"rules": rules.unwrap_or_else(|_| include_str!("default-rules.md").into())})
         }
         "repos" => {
             let one = |r: repos::Repo| {

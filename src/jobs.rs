@@ -1,9 +1,11 @@
 //! What can be changed from a screen. The terminal pages and the browser page do the same things here, and
 //! get one line back that says what happened.
 use crate::{
-    accounts, bulk,
+    accounts,
+    asks::{self, Reply},
+    bulk,
     closed::{self, Closed},
-    install, keep, keys, paths, record,
+    deputy, install, keep, keys, paths, record,
     record::Record,
     repos::{self, tidy, Repo},
     terminal,
@@ -20,17 +22,44 @@ pub enum Job {
         tabs: Vec<String>,
         model: Option<String>,
         effort: Option<String>,
+        /// The permission mode.
+        mode: Option<String>,
         message: Option<String>,
+        /// Interrupts what the session is doing. Otherwise a working session gets it when it is done.
+        #[serde(default)]
+        stop: bool,
+        /// Does not wait until the keyboard was quiet for a while.
+        #[serde(default)]
+        now: bool,
+    },
+    /// Answers a permission prompt or question that is open.
+    Answer {
+        id: String,
+        #[serde(flatten)]
+        reply: Reply,
+    },
+    /// Forgets what a working session was going to get.
+    Unsend {
+        tab: String,
+    },
+    /// Ends open sessions. Their conversations can be opened again.
+    Close {
+        tabs: Vec<String>,
     },
     /// Opens interrupted and closed sessions again.
     Open {
         tabs: Vec<String>,
         carry_on: bool,
+        message: Option<String>,
     },
     /// Starts a session in a folder, or goes on with the last one there.
     New {
         folder: String,
         last: bool,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        message: Option<String>,
     },
     /// Takes an interrupted session off the list.
     Forget {
@@ -71,6 +100,21 @@ pub enum Job {
     Keep {
         days: u64,
     },
+    /// The deputy answers, or stops doing so.
+    Away {
+        on: bool,
+        rules: Option<String>,
+    },
+}
+
+/// As the command line of Claude Code calls them.
+pub const MODES: &[&str] = &["manual", "acceptEdits", "plan", "auto", "bypassPermissions"];
+
+fn mode(name: Option<String>) -> Result<Option<String>, String> {
+    match given(name) {
+        Some(m) if !MODES.contains(&m.as_str()) => Err(format!("there is no permission mode {m}")),
+        m => Ok(m),
+    }
 }
 
 /// Text from a form: nothing if it is empty.
@@ -88,30 +132,69 @@ impl Job {
 
     fn work(self) -> Result<String, String> {
         match self {
-            Job::Send { tabs, model, effort, message } => {
+            Job::Send { tabs, model, effort, mode: to, message, stop, now } => {
                 let command = Command {
                     model: given(model),
                     effort: given(effort),
+                    mode: mode(to)?,
                     message: given(message),
+                    stop,
+                    now,
                     ..Default::default()
                 };
                 let targets: Vec<Record> =
                     bulk::managed().into_iter().filter(|r| tabs.contains(&r.tab)).collect();
+                if let Some(error) = bulk::too_old(&targets, &command) {
+                    return Err(error);
+                }
                 match targets.is_empty() {
                     true => Err("that session was closed".into()),
                     false => Ok(bulk::send_to(&targets, &command)),
                 }
             }
-            Job::Open { tabs, carry_on } => {
+            Job::Answer { id, reply } => {
+                mode(reply.mode.clone())?;
+                asks::answer(&id, &reply)?;
+                Ok(if reply.allow { "Answered. The session goes on." } else { "Told Claude not to." }.into())
+            }
+            Job::Unsend { tab } => {
+                let waiting =
+                    bulk::managed().iter().any(|r| r.tab == tab) && Command::pending(&tab).is_some();
+                if !waiting {
+                    return Err("the session has it already".into());
+                }
+                Command::discard(&tab);
+                Ok("Taken back".into())
+            }
+            Job::Close { tabs } => {
+                let quit = Command { quit: true, ..Default::default() };
+                let all = bulk::managed().into_iter().filter(|r| tabs.contains(&r.tab));
+                match all.filter(|r| quit.clone().send(&r.tab).is_ok()).count() {
+                    0 => Err("that session was closed already".into()),
+                    1 => Ok("Closed. You can reopen it from the list.".into()),
+                    n => Ok(format!("Closed {n} sessions. You can reopen them from the list.")),
+                }
+            }
+            Job::Open { tabs, carry_on, message } => {
                 let mut found = record::cut();
                 found.extend(Closed::default().list(closed::SHOWN));
                 found.retain(|r| tabs.contains(&r.tab));
-                match found.is_empty() {
-                    true => Err("that session is no longer in the list".into()),
-                    false => Ok(bulk::open_tabs(found, carry_on)),
+                if found.is_empty() {
+                    return Err("that session is no longer in the list".into());
                 }
+                let message = given(message);
+                let first = Command { message, ..Default::default() };
+                if first.message.is_some() {
+                    for r in &mut found {
+                        if r.tab == r.session_id {
+                            *r = closed::adopt(r.clone()).map_err(|e| e.to_string())?;
+                        }
+                        first.clone().send(&r.tab).map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(bulk::open_tabs(found, carry_on))
             }
-            Job::New { folder, last } => {
+            Job::New { folder, last, model, effort, mode: to, message } => {
                 let repo = Repo { path: tidy(&folder), used: 0 };
                 if !repo.path.is_absolute() || !repo.path.is_dir() {
                     return Err(format!("there is no folder {folder}"));
@@ -120,6 +203,17 @@ impl Job {
                     true => repos::last_session(&repo)?,
                     false => repos::new_session(&repo).map_err(|e| e.to_string())?,
                 };
+                // A session that is opened begins with what is queued for it.
+                let first = Command {
+                    model: given(model),
+                    effort: given(effort),
+                    mode: mode(to)?,
+                    message: given(message),
+                    ..Default::default()
+                };
+                if first != Command::default() {
+                    first.send(&record.tab).map_err(|e| e.to_string())?;
+                }
                 Ok(bulk::open_tabs(vec![record], false))
             }
             Job::Forget { tab } => {
@@ -194,6 +288,19 @@ impl Job {
                 Ok(format!("Deleted {name}"))
             }
             Job::Keep { days } => keep::choose(days),
+            Job::Away { on: true, rules } => {
+                if let Some(rules) = given(rules) {
+                    paths::write_atomic(&deputy::rules_file(), &(rules + "\n")).map_err(|e| e.to_string())?;
+                }
+                if deputy::active() {
+                    return Err("away mode is on already".into());
+                }
+                match terminal::popup(&["away"]) {
+                    true => Ok("The deputy starts in a window of its own. Leave that open.".into()),
+                    false => Err("no window could be opened. Type: sherd away".into()),
+                }
+            }
+            Job::Away { on: false, .. } => Ok(deputy::end()),
         }
     }
 }

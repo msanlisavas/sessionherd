@@ -30,9 +30,12 @@ const JUST_NOW_MS: u64 = 10_000;
 pub struct Command {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub mode: Option<String>,
     pub message: Option<String>,
     /// Also when a background command or a scheduled wakeup would be lost.
     pub force: bool,
+    /// Interrupts the work that is going on.
+    pub stop: bool,
     /// Do not wait until the user is away from the keyboard.
     pub now: bool,
     /// The user asked for a relaunch, whatever the deputy adds.
@@ -61,7 +64,9 @@ impl Command {
             if let Some(old) = Self::pending(tab) {
                 self.model = self.model.take().or(old.model);
                 self.effort = self.effort.take().or(old.effort);
+                self.mode = self.mode.take().or(old.mode);
                 self.force |= old.force;
+                self.stop |= old.stop;
                 self.now |= old.now;
                 self.refresh |= old.refresh;
                 if self.deputy_message.is_none() {
@@ -122,6 +127,9 @@ pub enum Decision {
 /// May this session be relaunched? An open question would be lost, running work would be repeated.
 pub fn decide(r: &Record, c: &Command, input_idle: Option<u64>, quiet: u64, now: u64) -> Decision {
     if c.quit {
+        return Decision::Now;
+    }
+    if c.stop && r.status != Status::Waiting {
         return Decision::Now;
     }
     let settled = match r.status {
@@ -203,6 +211,7 @@ pub fn new_uuid() -> String {
 fn claim(r: &mut Record) {
     r.wrapper_pid = std::process::id();
     r.wrapper_start = sys::start_time(r.wrapper_pid).unwrap_or_default();
+    r.wrapper_version = env!("CARGO_PKG_VERSION").into();
     r.claude_pid = 0;
     r.offered = false;
     r.updated = now_ms();
@@ -385,6 +394,7 @@ pub fn resume(tab: &str, carry_on: bool) -> i32 {
     let record = record::update(tab, |r| {
         r.model = queued.model.clone().or(r.model.take());
         r.effort = queued.effort.clone().or(r.effort.take());
+        r.permission_mode = queued.mode.clone().or(r.permission_mode.take());
         true
     })
     .unwrap_or(record);
@@ -488,6 +498,7 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
                     let Some(record) = record::update(tab, |r| {
                         r.model = command.model.clone().or(r.model.take());
                         r.effort = command.effort.clone().or(r.effort.take());
+                        r.permission_mode = command.mode.clone().or(r.permission_mode.take());
                         r.deputy_prompt = command.deputy_message.is_some();
                         true
                     }) else {
@@ -595,6 +606,10 @@ mod tests {
         for status in [Status::Working, Status::Waiting] {
             let r = Record { status, ..idle_since(1000) };
             assert_eq!(decide(&r, &forced, Some(999), 120, 5300), Decision::Later);
+            // Unless the user asks for just that. An open question still has to be answered.
+            let stop = Command { stop: true, ..command(5000) };
+            let expected = if status == Status::Working { Decision::Now } else { Decision::Later };
+            assert_eq!(decide(&r, &stop, Some(0), 120, 5300), expected);
         }
         let background = Record { status: Status::Background, ..idle_since(1000) };
         let scheduled = Record { crons: 1, ..idle_since(1000) };

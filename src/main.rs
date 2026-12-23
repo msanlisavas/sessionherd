@@ -1,6 +1,8 @@
 //! sherd: restore, watch, change and answer many Claude Code sessions.
 mod accounts;
+mod asks;
 mod bulk;
+mod chat;
 mod claude;
 mod closed;
 mod cmd;
@@ -48,6 +50,7 @@ Usage: sherd [command]
 
   model <model> [names]        Change the model
   effort <level> [names]       Change the effort level
+  mode <mode> [names]          Change the permission mode: manual, acceptEdits, plan, auto
   restart [names]              Relaunch, for example after a Claude Code update
   send <text> [names]          Send the same message
       --force                    also end background commands and scheduled wakeups
@@ -130,6 +133,21 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
         "model" => bulk(|v| Command { model: Some(v), ..Default::default() }, "the model"),
         "effort" => bulk(|v| Command { effort: Some(v), ..Default::default() }, "the effort level"),
         "send" => bulk(|v| Command { message: Some(v), ..Default::default() }, "the message"),
+        "mode" => {
+            // A session must not give itself or others more freedom than the person did.
+            if std::env::var_os("CLAUDECODE").is_some() {
+                return Err("only a person can change permission modes, in a terminal of their own".into());
+            }
+            if let Some(m) =
+                args.iter().find(|a| !a.starts_with("--")).filter(|m| !jobs::MODES.contains(&m.as_str()))
+            {
+                return Err(format!(
+                    "there is no permission mode {m}. Choose from: {}",
+                    jobs::MODES.join(", ")
+                ));
+            }
+            bulk(|v| Command { mode: Some(v), ..Default::default() }, "the permission mode")
+        }
         "restart" | "refresh" => bulk(|_| Command::default(), ""),
         "apply" => Ok(bulk::apply(&Args::parse(args, &[])?.rest)),
         "away" => {
