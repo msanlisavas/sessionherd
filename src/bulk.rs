@@ -119,6 +119,51 @@ pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
     })
 }
 
+/// Gives open sessions a command and says in one line what comes of it.
+pub fn send_to(targets: &[Record], command: &Command) -> String {
+    let (mut now, mut later, mut asking, mut failed) = (0, 0, 0, 0);
+    for r in targets {
+        match plan(r, command) {
+            None => asking += 1,
+            Some(_) if command.clone().send(&r.tab).is_err() => failed += 1,
+            Some("now") => now += 1,
+            Some(_) => later += 1,
+        }
+    }
+    let parts = [
+        (now, if command.message.is_some() { "getting your message now" } else { "restarting now" }),
+        (later, "will follow once idle"),
+        (asking, "skipped, waiting for your answer"),
+        (failed, "could not be reached"),
+    ];
+    let parts: Vec<String> =
+        parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}")).collect();
+    parts.join(" · ")
+}
+
+/// Opens interrupted and closed sessions in tabs and says in one line what came of it.
+pub fn open_tabs(records: Vec<Record>, carry_on: bool) -> String {
+    let mut lines = Vec::new();
+    adopt_and_open(records, carry_on, &mut |line| lines.push(line.trim().to_string()));
+    match lines.iter().find(|l| !l.starts_with('+')) {
+        Some(problem) => problem.trim_start_matches("! ").to_string(),
+        None if lines.len() == 1 => format!("Opened in a new tab: {}", lines[0].trim_start_matches("+ ")),
+        None => format!("Opened {} new tabs", lines.len()),
+    }
+}
+
+pub fn adopt_and_open(records: Vec<Record>, carry_on: bool, say: &mut dyn FnMut(String)) {
+    let mut all = Vec::new();
+    for r in records {
+        // Closed ones have no tab yet.
+        match if r.tab == r.session_id { closed::adopt(r) } else { Ok(r) } {
+            Ok(r) => all.push(r),
+            Err(e) => say(format!("sherd: {e}")),
+        }
+    }
+    terminal::open(&all, carry_on, say);
+}
+
 pub fn send(names: &[String], command: Command, yes: bool) -> i32 {
     let targets = match select(names) {
         Ok(targets) => targets,

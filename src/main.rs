@@ -9,10 +9,12 @@ mod edits;
 mod flags;
 mod hook;
 mod install;
+mod jobs;
 mod keep;
 mod keys;
 mod mcp;
 mod notify;
+mod pages;
 mod paths;
 mod record;
 mod redact;
@@ -24,6 +26,7 @@ mod ui;
 mod usage;
 mod vault;
 mod view;
+mod web;
 mod wrapper;
 
 use wrapper::Command;
@@ -33,6 +36,8 @@ const HELP: &str = "sherd: a session manager for Claude Code
 Usage: sherd [command]
 
   (nothing)                    Screen with all sessions, and keys for most of what is below
+  ui                           The same as a page in your browser
+      --no-open                  only show the address
   status [--json]              The same as text
   restore [names]              Open cut sessions again, each in its own tab; with a name, closed ones too
       --all                      also those that were done
@@ -141,6 +146,7 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
             Ok(deputy::away(a.rest.first().map(String::as_str), model.as_deref()))
         }
         "back" => Ok(deputy::back()),
+        "ui" => Ok(web::run(!Args::parse(args, &["--no-open"])?.has("--no-open"))),
         "usage" => Ok(usage::run(if Args::parse(args, &["--week"])?.has("--week") { 7 * 24 } else { 5 })),
         "keep" => {
             let a = Args::parse(args, &["--yes"])?;

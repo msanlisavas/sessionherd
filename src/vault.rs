@@ -58,7 +58,7 @@ pub fn set(name: &str, key: &Key) -> Result<(), String> {
 }
 
 pub fn remove(name: &str) -> Result<(), String> {
-    if !file(name).exists() {
+    if !valid(name) || !file(name).exists() {
         return Err(format!("there is no key {}", paths::clean(name)));
     }
     store::delete(name)?;

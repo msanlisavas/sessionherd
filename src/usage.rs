@@ -1,7 +1,7 @@
 //! `sherd usage`: which sessions used the limit. Claude Code writes the tokens of every answer into its
 //! conversations; `/usage` adds them up by skill and plugin, but not by session.
 use crate::{accounts, closed, paths, record};
-use serde::{de::IgnoredAny, Deserialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
@@ -274,76 +274,122 @@ fn model_name(s: &Session) -> String {
     paths::short(most.trim_start_matches("claude-"), 14)
 }
 
+/// What one account used, as shares of that: every account has a limit of its own.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Shares {
+    pub account: String,
+    /// The largest first.
+    pub sessions: Vec<Share>,
+    /// Those without a name, such as claude -p in scripts.
+    pub scripts: usize,
+    pub scripts_share: f64,
+    /// One of the first could do with a shorter conversation.
+    pub long: bool,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Share {
+    /// From 0 to 100.
+    pub share: f64,
+    pub folder: String,
+    pub title: String,
+    pub open: bool,
+    pub model: String,
+    pub why: String,
+}
+
+pub fn overview(hours: u64) -> Vec<Shares> {
+    let since = paths::now_ms().saturating_sub(hours * HOUR);
+    let open: Vec<String> = record::running().into_iter().map(|r| r.session_id).collect();
+    let one = |dir: PathBuf| {
+        let shares = shares(&collect(&dir, since), &open)?;
+        Some(Shares { account: accounts::title_of(&dir), ..shares })
+    };
+    accounts::dirs().into_iter().filter_map(one).collect()
+}
+
+/// Nothing if nothing was used.
+fn shares(sessions: &HashMap<PathBuf, Session>, open: &[String]) -> Option<Shares> {
+    let all: f64 = sessions.values().map(|s| s.cost.total()).sum();
+    if all <= 0.0 {
+        return None;
+    }
+    let mut out = Shares::default();
+    let mut rows = Vec::new();
+    for (path, s) in sessions {
+        match closed::describe(path) {
+            Some(r) => rows.push((s, r)),
+            None => {
+                out.scripts += 1;
+                out.scripts_share += 100.0 * s.cost.total() / all;
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.0.cost.total().total_cmp(&a.0.cost.total()));
+    out.long = rows.iter().take(3).any(|(s, _)| {
+        s.cost.again + s.cost.reread > s.cost.total() / 2.0
+            && s.cost.context / s.cost.answers.max(1) > 150_000
+    });
+    out.sessions = rows
+        .into_iter()
+        .map(|(s, r)| Share {
+            share: 100.0 * s.cost.total() / all,
+            folder: r.folder(),
+            title: r.title(),
+            open: open.contains(&r.session_id),
+            model: model_name(s),
+            why: reason(s),
+        })
+        .collect();
+    Some(out)
+}
+
+pub fn percent(share: f64) -> String {
+    match share {
+        p if p < 1.0 => " <1%".to_string(),
+        p => format!("{p:>3.0}%"),
+    }
+}
+
+pub const TO_USE_LESS: &str =
+    "To use less: /compact in a long conversation before you take a break, and /clear when you begin something else.";
+pub const ESTIMATE: &str = "Estimated from the conversations on this computer and list prices. Other devices and claude.ai count towards the same limit but are not in here. /usage in Claude Code shows the limit itself.";
+
 pub fn run(hours: u64) -> i32 {
     let span = match hours {
         h if h % 24 == 0 => format!("{} days", h / 24),
         h => format!("{h} hours"),
     };
-    let since = paths::now_ms().saturating_sub(hours * HOUR);
-    // Every account has a limit of its own, so the shares are of that.
-    let mut all: Vec<(PathBuf, HashMap<PathBuf, Session>)> =
-        accounts::dirs().into_iter().map(|d| (d.clone(), collect(&d, since))).collect();
-    all.retain(|(_, sessions)| sessions.values().any(|s| s.cost.total() > 0.0));
+    let all = overview(hours);
     if all.is_empty() {
         println!("No Claude Code session used anything in the last {span}.");
         return 0;
     }
     println!("What used your limit in the last {span}:\n");
-    let mut long = false;
-    let several = all.len() > 1;
-    for (dir, sessions) in &all {
-        if several {
-            println!("{}:", accounts::title_of(dir));
+    for a in &all {
+        if all.len() > 1 {
+            println!("{}:", a.account);
         }
-        long |= show(sessions);
+        for s in a.sessions.iter().take(SHOWN) {
+            let state = if s.open { "open now, " } else { "" };
+            println!("{}  {} · {}", percent(s.share), paths::short(&s.folder, 24), s.title);
+            println!("      {state}{}, {}", s.model, s.why);
+        }
+        if a.sessions.len() > SHOWN {
+            let rest = a.sessions[SHOWN..].iter().map(|s| s.share).sum();
+            println!("{}  {} other sessions", percent(rest), a.sessions.len() - SHOWN);
+        }
+        if a.scripts > 0 {
+            let share = percent(a.scripts_share);
+            println!("{share}  {} without a name, such as claude -p in scripts", a.scripts);
+        }
         println!();
     }
-    if long {
-        println!("To use less: /compact in a long conversation before you take a break, and /clear when you");
-        println!("begin something else.\n");
+    if all.iter().any(|a| a.long) {
+        println!("{TO_USE_LESS}\n");
     }
-    println!(
-        "Estimated from the conversations on this computer and list prices. Other devices and claude.ai"
-    );
-    println!(
-        "count towards the same limit but are not in here. /usage in Claude Code shows the limit itself."
-    );
+    println!("{ESTIMATE}");
     0
-}
-
-/// The sessions of one account. True if one of the first could do with a shorter conversation.
-fn show(sessions: &HashMap<PathBuf, Session>) -> bool {
-    let all: f64 = sessions.values().map(|s| s.cost.total()).sum();
-    let open: Vec<String> = record::running().into_iter().map(|r| r.session_id).collect();
-    let mut rows = Vec::new();
-    let (mut scripts, mut runs) = (0.0, 0);
-    for (path, s) in sessions {
-        match closed::describe(path) {
-            Some(r) => rows.push((s, r)),
-            None => (scripts, runs) = (scripts + s.cost.total(), runs + 1),
-        }
-    }
-    rows.sort_by(|a, b| b.0.cost.total().total_cmp(&a.0.cost.total()));
-    let share = |part: f64| match 100.0 * part / all {
-        p if p < 1.0 => " <1%".to_string(),
-        p => format!("{p:>3.0}%"),
-    };
-    for (s, r) in rows.iter().take(SHOWN) {
-        let state = if open.contains(&r.session_id) { "open now, " } else { "" };
-        println!("{}  {} · {}", share(s.cost.total()), paths::short(&r.folder(), 24), r.title());
-        println!("      {state}{}, {}", model_name(s), reason(s));
-    }
-    if rows.len() > SHOWN {
-        let rest = rows[SHOWN..].iter().map(|(s, _)| s.cost.total()).sum();
-        println!("{}  {} other sessions", share(rest), rows.len() - SHOWN);
-    }
-    if runs > 0 {
-        println!("{}  {runs} without a name, such as claude -p in scripts", share(scripts));
-    }
-    rows.iter().take(3).any(|(s, _)| {
-        s.cost.again + s.cost.reread > s.cost.total() / 2.0
-            && s.cost.context / s.cost.answers.max(1) > 150_000
-    })
 }
 
 #[cfg(test)]

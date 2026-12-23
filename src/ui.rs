@@ -1,12 +1,13 @@
 //! `sherd` without arguments. The arrows and Enter are enough for everything; the keys are shortcuts.
 //! What it looks like is in `view.rs`.
 use crate::{
-    bulk, claude,
+    accounts, bulk, claude,
     closed::{self, Closed},
-    deputy, install, keep, keys,
+    deputy, install,
+    pages::{Pages, Tab, Then},
     record::{self, Record, Status},
     repos::{self, Repo},
-    terminal, usage, view,
+    terminal, view, web,
     wrapper::Command,
 };
 use crossterm::{
@@ -28,7 +29,7 @@ pub enum Kind {
 }
 
 /// What the help page offers, in the order of `view::help`.
-pub const HELP_ROWS: usize = 5;
+pub const HELP_ROWS: usize = 3;
 
 const OTHER: &str = "other...";
 
@@ -83,6 +84,8 @@ pub enum Mode {
     /// How to take in a session that was started without sherd.
     Outside(String),
     Help(usize),
+    /// One of the other pages, which `pages` keeps.
+    Page,
 }
 
 impl Mode {
@@ -172,9 +175,9 @@ enum Exit {
     Open(bool),
     Away,
     Back,
-    Usage,
-    Keep,
-    Keys,
+    /// To the account in `sign_in`.
+    SignIn,
+    Browser,
     Doctor,
     Setup,
 }
@@ -202,13 +205,20 @@ pub struct App {
     pub repos: Vec<Repo>,
     pub note: String,
     pub away: bool,
-    not_set_up: bool,
+    pub not_set_up: bool,
     /// Conversations that Claude Code deletes within days.
     pub expiring: usize,
+    pub pages: Pages,
+    sign_in: String,
 }
 
 impl App {
-    fn load(&mut self) {
+    /// For the page in the browser, which shows the same rows.
+    pub fn for_page() -> App {
+        App { not_set_up: !install::hooked(), ..Default::default() }
+    }
+
+    pub fn load(&mut self) {
         self.away = deputy::active();
         let found = Found {
             cut: record::cut(),
@@ -315,30 +325,13 @@ impl App {
         }
     }
 
-    fn open_tabs(&mut self, carry_on: bool, say: &mut dyn FnMut(String)) {
-        let mut all = Vec::new();
-        for r in std::mem::take(&mut self.opening) {
-            self.selected.remove(&r.tab);
-            // Closed ones have no tab yet.
-            match if r.tab == r.session_id { closed::adopt(r) } else { Ok(r) } {
-                Ok(r) => all.push(r),
-                Err(e) => say(format!("sherd: {e}")),
-            }
-        }
-        terminal::open(&all, carry_on, say);
-    }
-
     /// Opens tabs while the screen stays.
     fn open_here(&mut self, carry_on: bool) -> io::Result<()> {
         self.note = "Opening...".into();
         view::draw(self)?;
-        let mut lines = Vec::new();
-        self.open_tabs(carry_on, &mut |line| lines.push(line.trim().to_string()));
-        self.note = match lines.iter().find(|l| !l.starts_with('+')) {
-            Some(problem) => problem.clone(),
-            None if lines.len() == 1 => format!("Opened in a new tab: {}", lines[0].trim_start_matches("+ ")),
-            None => format!("Opened {} new tabs", lines.len()),
-        };
+        let opening = std::mem::take(&mut self.opening);
+        self.selected.retain(|t| !opening.iter().any(|r| r.tab == *t));
+        self.note = bulk::open_tabs(opening, carry_on);
         // Keys pressed meanwhile were not meant for the list as it is now.
         while event::poll(Duration::ZERO)? {
             event::read()?;
@@ -347,24 +340,7 @@ impl App {
     }
 
     fn send(&mut self, command: Command) {
-        let (mut now, mut later, mut asking, mut failed) = (0, 0, 0, 0);
-        for r in std::mem::take(&mut self.acting) {
-            match bulk::plan(&r, &command) {
-                None => asking += 1,
-                Some(_) if command.clone().send(&r.tab).is_err() => failed += 1,
-                Some("now") => now += 1,
-                Some(_) => later += 1,
-            }
-        }
-        let parts = [
-            (now, if command.message.is_some() { "getting your message now" } else { "restarting now" }),
-            (later, "will follow once idle"),
-            (asking, "skipped, waiting for your answer"),
-            (failed, "could not be reached"),
-        ];
-        let parts: Vec<String> =
-            parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}")).collect();
-        self.note = parts.join(" · ");
+        self.note = bulk::send_to(&std::mem::take(&mut self.acting), &command);
         self.selected.clear();
         self.mode = Mode::List;
     }
@@ -418,17 +394,57 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.mode = Mode::Help(at.saturating_sub(1)),
             KeyCode::Down | KeyCode::Char('j') => self.mode = Mode::Help((at + 1).min(HELP_ROWS - 1)),
             KeyCode::Enter => {
-                self.mode = Mode::List;
                 return Some(match at {
                     0 => self.away_or_back(),
-                    1 => Exit::Usage,
-                    2 => Exit::Keep,
-                    3 => Exit::Keys,
+                    1 => Exit::Browser,
                     _ => Exit::Doctor,
                 });
             }
-            KeyCode::Esc | KeyCode::Char('?' | 'q') => self.mode = Mode::List,
+            KeyCode::Char('q') => return Some(Exit::Quit),
+            KeyCode::Esc | KeyCode::Char('?') => self.mode = Mode::List,
             _ => {}
+        }
+        None
+    }
+
+    pub fn tab(&self) -> Tab {
+        match self.mode {
+            Mode::Help(_) => Tab::Help,
+            Mode::Page => self.pages.tab,
+            _ => Tab::Sessions,
+        }
+    }
+
+    fn go(&mut self, tab: Tab) {
+        self.mode = match tab {
+            Tab::Sessions => Mode::List,
+            Tab::Help => Mode::Help(0),
+            tab => {
+                self.pages.open(tab);
+                Mode::Page
+            }
+        };
+    }
+
+    fn page_key(&mut self, code: KeyCode) -> Option<Exit> {
+        if self.pages.typing().is_none() {
+            match code {
+                KeyCode::Char('q') => return Some(Exit::Quit),
+                KeyCode::Char('?') => {
+                    self.go(Tab::Help);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        match self.pages.key(code) {
+            Then::Stay => {}
+            Then::Say(note) => self.note = note,
+            Then::Leave => self.go(Tab::Sessions),
+            Then::SignIn(name) => {
+                self.sign_in = name;
+                return Some(Exit::SignIn);
+            }
         }
         None
     }
@@ -502,7 +518,21 @@ impl App {
     /// Some to close the screen.
     fn key(&mut self, code: KeyCode) -> Option<Exit> {
         self.note.clear();
+        let by = match code {
+            KeyCode::Right | KeyCode::Tab => 1,
+            KeyCode::Left | KeyCode::BackTab => -1,
+            _ => 0,
+        };
+        let on_tab = matches!(self.mode, Mode::List | Mode::Help(_) | Mode::Page);
+        if by != 0 && on_tab && (self.mode != Mode::Page || self.pages.typing().is_none()) {
+            let (now, next) = (self.tab(), self.tab().next(by));
+            if now != next {
+                self.go(next);
+            }
+            return None;
+        }
         match self.mode.clone() {
+            Mode::Page => return self.page_key(code),
             Mode::List => return self.list_key(code),
             Mode::Find(text, at) => return self.find_key(code, text, at),
             Mode::Help(at) => return self.help_key(code, at),
@@ -538,6 +568,7 @@ impl App {
             }
             KeyCode::Char('n') => self.find(),
             KeyCode::Char('w') => return Some(self.away_or_back()),
+            KeyCode::Char('b') => return Some(Exit::Browser),
             KeyCode::Char('?') => self.mode = Mode::Help(0),
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -604,7 +635,7 @@ pub fn run() -> i32 {
     if !stdout().is_terminal() || !io::stdin().is_terminal() {
         return bulk::status(false);
     }
-    let mut app = App { not_set_up: !install::hooked(), ..Default::default() };
+    let mut app = App::for_page();
     loop {
         let result = screen::enable_raw_mode()
             .and_then(|_| execute!(stdout(), screen::EnterAlternateScreen, cursor::Hide))
@@ -615,14 +646,22 @@ pub fn run() -> i32 {
             Ok(Exit::Quit) => return 0,
             // Only without a terminal to open tabs in: the commands to type have to stay readable.
             Ok(Exit::Open(carry_on)) => {
-                app.open_tabs(carry_on, &mut |line| println!("{line}"));
+                let opening = std::mem::take(&mut app.opening);
+                bulk::adopt_and_open(opening, carry_on, &mut |line| println!("{line}"));
                 return 0;
             }
             Ok(Exit::Away) => return deputy::away(None, None),
             Ok(Exit::Back) => drop(deputy::back()),
-            Ok(Exit::Usage) => drop(usage::run(5)),
-            Ok(Exit::Keep) => drop(keep::show()),
-            Ok(Exit::Keys) => drop(keys::list()),
+            Ok(Exit::SignIn) => {
+                if let Err(e) = accounts::sign_in(&app.sign_in) {
+                    eprintln!("sherd: {e}");
+                }
+                app.go(Tab::Accounts);
+            }
+            Ok(Exit::Browser) => {
+                web::run(true);
+                continue;
+            }
             Ok(Exit::Doctor) => drop(install::doctor()),
             Ok(Exit::Setup) => {
                 install::install(false, false);
@@ -662,11 +701,13 @@ fn events(app: &mut App) -> io::Result<Exit> {
             Some(key) => key,
             None => {
                 app.load();
+                app.pages.take();
                 view::draw(app)?;
-                match press(Duration::from_millis(1000))? {
+                let wait = if app.pages.is_loading() { 60 } else { 1000 };
+                match press(Duration::from_millis(wait))? {
                     Some(key) => key,
                     None => {
-                        quiet += 1;
+                        quiet += (wait == 1000) as u32;
                         if quiet == 8 {
                             app.note.clear();
                         }
@@ -679,7 +720,12 @@ fn events(app: &mut App) -> io::Result<Exit> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Ok(Exit::Quit);
         }
-        if let (Mode::Type(_, text), KeyCode::Enter) = (&mut app.mode, key.code) {
+        let text = match &mut app.mode {
+            Mode::Type(_, text) => Some(text),
+            Mode::Page => app.pages.typing(),
+            _ => None,
+        };
+        if let (Some(text), KeyCode::Enter) = (text, key.code) {
             // Nobody types this fast: it is a line break in pasted text, not the end of the input.
             next = press(Duration::from_millis(30))?;
             if next.is_some() {

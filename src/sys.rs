@@ -13,6 +13,7 @@ mod imp {
         Foundation::{
             CloseHandle, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
         },
+        Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         System::{
             Console::*,
             JobObjects::*,
@@ -130,6 +131,23 @@ mod imp {
     pub fn keep_output() {
         for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+
+    /// Bytes that nobody can guess.
+    pub fn random() -> io::Result<[u8; 32]> {
+        let mut bytes = [0; 32];
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        match status {
+            0 => Ok(bytes),
+            _ => Err(io::Error::other("Windows gave no random numbers")),
         }
     }
 
@@ -295,6 +313,13 @@ mod imp {
 
     /// Children with pipes of their own replace ours here.
     pub fn keep_output() {}
+
+    /// Bytes that nobody can guess.
+    pub fn random() -> io::Result<[u8; 32]> {
+        let mut bytes = [0; 32];
+        io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+        Ok(bytes)
+    }
 
     /// Seconds since something was typed in this terminal.
     pub fn input_idle_secs() -> Option<u64> {

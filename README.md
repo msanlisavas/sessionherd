@@ -9,6 +9,14 @@ One small binary (`sherd`, about 1 MB). No background service, no telemetry, no 
 
 ![After a power cut, sherd lists the interrupted sessions and reopens them with one key. One of them asks a question and is answered from the list. Then all sessions change to another model at once, and a repo is found by typing.](docs/demo.gif)
 
+## With buttons, if you prefer
+
+`sherd ui` opens the same as a page in your browser: answer sessions, change models, reopen what was interrupted, start new ones, and look after usage, accounts and keys.
+
+![The page shows one piece of tile for each session, red for those that wait for you. The question of one session is open next to the list, with a box to answer it and buttons for model and effort.](docs/ui.png)
+
+There is no app to install and nothing stays in the background. The page is part of the same small program, needs no internet connection, and `sherd` ends it when you close the page. Your sessions stay in their terminal tabs.
+
 ## One word to remember
 
 Type `sherd`. The arrows and `Enter` are enough for everything, and the line at the bottom always says what `Enter` does where you are:
@@ -18,7 +26,13 @@ Type `sherd`. The arrows and `Enter` are enough for everything, and the line at 
 - on an **interrupted** or **closed** one: open it again in a new tab, with the same conversation
 - on **Start a new session**: find a repository by typing a few letters
 
-`Space` selects several at once. `?` lists the shortcuts, away mode and the setup check.
+`Space` selects several at once. The left and right arrows go to the other pages:
+
+- **Usage**: which sessions used your limit
+- **Accounts**: which Claude account each project uses, and what pays for it
+- **Keys**: what you saved, and which projects may use it
+- **History**: how long conversations are kept
+- **Help**: the shortcuts, away mode, the browser page and the setup check
 
 You often need not even that:
 
@@ -50,13 +64,14 @@ The first line is this session: model, context used, git, pull request, folder a
 | Restart all sessions after a Claude Code update | `sherd restart` |
 | Tell several sessions the same thing | `sherd send "Commit what you have"` |
 | See what every session is doing | `sherd` or `sherd status` |
+| Do all of this with buttons, in the browser | `sherd ui` |
 | Have questions answered while you are away | `sherd away`, then `sherd back` |
 | See which sessions used your limit, and why | `sherd usage`, or `--week` |
 | Use another Claude account in some projects | `sherd account`, see [Accounts](#two-accounts) |
 | Keep conversations longer than 30 days | `sherd keep 365` |
 | Let commands use a key that Claude does not see | `sherd key`, see [Keys](#keys) |
 
-All of this is also in `sherd` itself: press `?`.
+Most of this is also in `sherd` itself, without typing commands.
 
 You also get a desktop notification when a session needs you, or finishes something that took a while.
 
@@ -232,6 +247,8 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 - Live status comes partly from files Claude Code does not document. If they change, status gets less precise and `sherd doctor` says so.
 - Sessions in IDEs, `claude -p` and background sessions are not managed.
 - Claude Code deletes conversations 30 days after they were last used, unless you change that. `sherd` warns you three days before, and `sherd keep 365` sets `cleanupPeriodDays` in your Claude Code settings.
+
+- `sherd ui` works on the computer where the sessions run. It cannot be opened from another one.
 
 ## Settings
 

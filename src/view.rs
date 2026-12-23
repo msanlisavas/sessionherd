@@ -1,6 +1,8 @@
 //! What the screen of `ui.rs` looks like. Every page says in words what it shows and what Enter does.
 use crate::{
-    bulk, claude, keep, paths,
+    bulk, claude, keep,
+    pages::TABS,
+    paths,
     paths::{clean, short},
     record::{Record, Status},
     repos,
@@ -19,48 +21,48 @@ const WIDEST: usize = 120;
 const AGE: usize = 8;
 
 #[derive(Default)]
-struct Line {
+pub struct Line {
     /// The cursor is on it.
     here: bool,
     parts: Vec<(Color, bool, String)>,
 }
 
 impl Line {
-    fn new(text: impl Into<String>) -> Line {
+    pub fn new(text: impl Into<String>) -> Line {
         Line::default().plain(text)
     }
 
-    fn part(mut self, color: Color, bold: bool, text: impl Into<String>) -> Line {
+    pub fn part(mut self, color: Color, bold: bool, text: impl Into<String>) -> Line {
         self.parts.push((color, bold, text.into()));
         self
     }
 
-    fn plain(self, text: impl Into<String>) -> Line {
+    pub fn plain(self, text: impl Into<String>) -> Line {
         self.part(Color::Reset, false, text)
     }
 
-    fn dim(self, text: impl Into<String>) -> Line {
+    pub fn dim(self, text: impl Into<String>) -> Line {
         self.part(Color::DarkGrey, false, text)
     }
 
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         self.parts.iter().map(|p| p.2.as_str()).collect()
     }
 }
 
 #[derive(Default)]
-struct Page {
+pub struct Page {
     /// Stays in place while the rest scrolls.
-    head: Vec<Line>,
-    body: Vec<Line>,
+    pub head: Vec<Line>,
+    pub body: Vec<Line>,
     /// The line of `body` that has to be visible.
     at: usize,
     /// What Enter does here, then the other keys.
-    keys: [String; 2],
+    pub keys: [String; 2],
 }
 
 impl Page {
-    fn choice(&mut self, here: bool, line: Line) {
+    pub fn choice(&mut self, here: bool, line: Line) {
         if here {
             self.at = self.body.len();
         }
@@ -75,7 +77,7 @@ impl Page {
     }
 }
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(10);
     let mut out = Vec::new();
     for line in text.lines() {
@@ -99,7 +101,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// Cut or filled to exactly this width.
-fn cell(text: &str, width: usize) -> String {
+pub fn cell(text: &str, width: usize) -> String {
     format!("{:<width$}", short(text, width))
 }
 
@@ -123,7 +125,7 @@ pub fn outside_name(l: &claude::Live) -> String {
 }
 
 /// What an open session is doing.
-fn state(r: &Record) -> String {
+pub fn state(r: &Record) -> String {
     let quoted = |text: &str| format!("\"{}\"", short(text, 200));
     let queued = if Command::pending(&r.tab).is_some() { ", change queued" } else { "" };
     let state = match r.status {
@@ -145,14 +147,21 @@ fn state(r: &Record) -> String {
 fn session(app: &App, r: &Record, color: Color, state: &str, time: &str, width: usize) -> Line {
     let mut line = Line::default();
     let name = (width / 5).clamp(8, 22);
-    let mut taken = 3 + name + 2 + 2 + 1 + AGE;
+    let mut taken = 3 + 2 + name + 2 + 2 + 1 + AGE;
     if !app.selected.is_empty() {
         line = line.plain(if app.selected.contains(&r.tab) { "[x] " } else { "[ ] " });
         taken += 4;
     }
     let rest = width.saturating_sub(taken);
     let title = if state.is_empty() { rest } else { (rest * 2 / 5).min(36) };
-    line.part(Color::Reset, true, cell(&r.folder(), name) + "  ")
+    let (dot, dot_color) = match (r.status, color) {
+        // Nothing runs there.
+        _ if r.wrapper_pid == 0 || state.is_empty() => ("○ ", Color::DarkGrey),
+        (_, Color::Reset) => ("● ", Color::DarkGrey),
+        (_, color) => ("● ", color),
+    };
+    line.part(dot_color, false, dot)
+        .part(Color::Reset, true, cell(&r.folder(), name) + "  ")
         .plain(cell(&bulk::titled(r), title) + "  ")
         .part(color, false, cell(state, rest - title))
         .dim(format!(" {time:>AGE$}"))
@@ -222,19 +231,42 @@ fn enter(app: &App) -> String {
     }
 }
 
-fn list(app: &App, width: usize) -> Page {
-    let open = app.open().count();
-    let needing = app.open().filter(|r| bulk::needs_you(r)).count();
-    let mut counts = format!("{open} open");
-    if needing > 0 {
-        counts +=
-            &format!(" · {} you", if needing == 1 { "1 needs".into() } else { format!("{needing} need") });
+/// The names of all pages, with a mark under this one.
+fn tabs(app: &App, width: usize) -> Vec<Line> {
+    let now = app.tab();
+    let all: usize = TABS.iter().map(|t| t.name().len() + 3).sum();
+    let start = " sherd    ";
+    let mut names = Line::default().part(Color::Cyan, true, start);
+    let (mut before, mut under) = (start.len(), 0);
+    let mut used = start.len();
+    if width < start.len() + all {
+        names = names.part(Color::Reset, true, now.name()).dim("   ←→ more");
+        under = now.name().len();
+        used += under + 10;
+    } else {
+        for tab in TABS {
+            if tab == now {
+                (before, under) = (used, tab.name().len());
+                names = names.part(Color::Reset, true, tab.name());
+            } else {
+                names = names.dim(tab.name());
+            }
+            names = names.plain("   ");
+            used += tab.name().len() + 3;
+        }
     }
-    let title = Line::default()
-        .part(Color::Cyan, true, " sherd")
-        .dim(format!("{counts:>w$}", w = width.saturating_sub(6)));
-    let mut page =
-        Page { head: vec![title, Line::default(), summary(app), Line::default()], ..Default::default() };
+    let open = format!("{} open", app.open().count());
+    if width > used + open.len() {
+        names = names.dim(format!("{open:>w$}", w = width - used - 1));
+    }
+    let after = width.saturating_sub(before + under);
+    let rule = Line::default().dim("─".repeat(before)).part(Color::Cyan, true, "━".repeat(under));
+    vec![names, rule.dim("─".repeat(after))]
+}
+
+fn list(app: &App, width: usize) -> Page {
+    let mut page = Page { head: tabs(app, width), ..Default::default() };
+    page.head.extend([summary(app), Line::default()]);
     let known = app.rows.iter().any(|r| !matches!(r, Row::New | Row::Setup));
 
     let mut section = "";
@@ -292,10 +324,12 @@ fn list(app: &App, width: usize) -> Page {
     if app.expiring > 0 {
         let what = many(app.expiring, "old conversation");
         page.body.push(Line::default());
-        page.body.push(Line::default().dim(format!(
-            "   Claude Code deletes {what} within {} days. To keep them: ?, Old conversations",
-            keep::SOON
-        )));
+        page.body.push(
+            Line::default().dim(format!(
+                "   Claude Code deletes {what} within {} days. To keep them: History",
+                keep::SOON
+            )),
+        );
     }
     if !known {
         page.body.push(Line::default());
@@ -307,7 +341,7 @@ fn list(app: &App, width: usize) -> Page {
         0 => "Space: select several".into(),
         n => format!("{n} selected, Esc: clear"),
     };
-    page.keys = [enter(app), format!("↑↓: move   {select}   ?: help   q: quit")];
+    page.keys = [enter(app), format!("↑↓: move   ←→: other pages   {select}   q: quit")];
     page
 }
 
@@ -450,16 +484,14 @@ fn outside(name: &str, width: usize) -> Page {
 }
 
 fn help(app: &App, at: usize, width: usize) -> Page {
-    let mut page = titled("Help", width);
+    let mut page = Page { head: tabs(app, width), ..Default::default() };
     let away = match app.away {
         true => ("I am back", "ends away mode and shows what was answered"),
         false => ("Go away", "a Claude session answers the others while you are gone"),
     };
     let rows: [(&str, &str); HELP_ROWS] = [
         away,
-        ("What used my limit", "which sessions, and why"),
-        ("Old conversations", "how long Claude Code keeps them, and which go soon"),
-        ("My keys", "saved API keys and passwords, and which projects may use them"),
+        ("Open in the browser", "the same with buttons, and closes with the page"),
         ("Check the setup", "finds out what is wrong if something does not work"),
     ];
     for (i, (name, hint)) in rows.iter().enumerate() {
@@ -475,6 +507,8 @@ fn help(app: &App, at: usize, width: usize) -> Page {
         ("d", "remove an interrupted session from the list, the conversation is kept"),
         ("Space  a", "select one, select all open sessions"),
         ("w", "go away, or come back"),
+        ("b", "open all of this in the browser"),
+        ("←  →", "the other pages"),
         ("q", "quit; your sessions keep running"),
     ] {
         page.body.push(Line::default().part(Color::Reset, true, format!("   {key:<10}")).plain(what));
@@ -484,7 +518,7 @@ fn help(app: &App, at: usize, width: usize) -> Page {
         "Inside any Claude Code session you can also just ask: /sherd move everything to opus",
         width,
     );
-    page.keys = ["Enter: choose".into(), "↑↓: move   Esc: back".into()];
+    page.keys = ["Enter: choose".into(), "↑↓: move   ←→: other pages   q: quit".into()];
     page
 }
 
@@ -497,6 +531,11 @@ fn page(app: &App, width: usize) -> Page {
         Mode::Find(text, at) => find(app, text, *at, width),
         Mode::Outside(name) => outside(name, width),
         Mode::Help(at) => help(app, *at, width),
+        Mode::Page => {
+            let mut page = Page { head: tabs(app, width), ..Default::default() };
+            app.pages.draw(&mut page, width);
+            page
+        }
     }
 }
 
@@ -603,6 +642,25 @@ mod tests {
     }
 
     #[test]
+    fn every_page_fits_and_says_what_enter_does() {
+        use crate::pages::{tests::example as pages, Tab};
+        let mut app = example();
+        app.mode = Mode::Page;
+        for tab in [Tab::Usage, Tab::Accounts, Tab::Keys, Tab::History] {
+            app.pages = pages(tab);
+            for (width, height) in [(40, 10), (79, 24), (119, 45)] {
+                let all = lines(&app, width, height);
+                assert_eq!(all.len(), height);
+                assert_eq!(all.iter().filter(|l| l.here).count(), 1, "{width}x{height} {}", tab.name());
+                assert!(all[height - 2].text().starts_with(" Enter: "));
+            }
+            let all = text(&app, 79, 40);
+            assert!(all.lines().all(|l| l.chars().count() <= 79), "{all}");
+            println!("{all}");
+        }
+    }
+
+    #[test]
     fn help_offers_everything_in_one_place() {
         let mut app = example();
         app.expiring = 2;
@@ -612,7 +670,7 @@ mod tests {
             assert_eq!(lines(&app, 80, 40).iter().filter(|l| l.here).count(), 1);
         }
         let all = text(&app, 80, 40);
-        for wanted in ["Go away", "What used my limit", "Old conversations", "My keys", "Check the setup"] {
+        for wanted in ["Go away", "Check the setup", "Usage", "Accounts", "Keys", "History"] {
             assert!(all.contains(wanted), "{wanted} is missing in\n{all}");
         }
     }

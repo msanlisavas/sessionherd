@@ -2,7 +2,8 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -1081,4 +1082,168 @@ fn an_account_pays_with_a_saved_key_of_its_own() {
         assert_eq!(used("alone", None), "client-key-123");
         assert_eq!(handed("alone"), "unset ANTHROPIC_API_KEY\n");
     }
+}
+
+/// `sherd ui` as a browser sees it.
+struct Page {
+    server: Child,
+    port: u16,
+    token: String,
+    code: String,
+}
+
+impl Page {
+    fn new(w: &World) -> Page {
+        let mut command = w.command("cli", &["ui", "--no-open"]);
+        command.env("SESSIONHERD_UI_SECS", "1").stdout(Stdio::piped());
+        let mut server = command.spawn().unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let url = lines.find_map(|l| Some(l.unwrap().trim().strip_prefix("http://127.0.0.1:")?.to_string()));
+        let url = url.expect("an address");
+        let (port, code) = url.split_once("/#").unwrap();
+        // Goes on reading, so that the server can go on writing.
+        std::thread::spawn(move || lines.for_each(drop));
+        Page { server, port: port.parse().unwrap(), token: String::new(), code: code.into() }
+    }
+
+    fn connect(&self, request: &str, headers: &str, body: &str) -> TcpStream {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let length = body.len();
+        let text = format!("{request} HTTP/1.1\r\n{headers}Content-Length: {length}\r\n\r\n{body}");
+        s.write_all(text.as_bytes()).unwrap();
+        s
+    }
+
+    fn raw(&self, request: &str, headers: &str, body: &str) -> (u16, String) {
+        let mut text = String::new();
+        self.connect(request, headers, body).read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().parse().unwrap(), body.into())
+    }
+
+    fn headers(&self) -> String {
+        format!("Host: 127.0.0.1:{}\r\nX-Sherd: {}\r\n", self.port, self.token)
+    }
+
+    fn enter(&mut self) {
+        let (code, body) = self.raw("POST /enter", &self.headers(), &self.code);
+        assert_eq!(code, 200);
+        self.token = serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().into();
+    }
+
+    fn ask(&self, request: &str, body: Value) -> Value {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let (code, text) = self.raw(request, &self.headers(), &body);
+        assert_eq!(code, 200, "{request}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn run(&self, job: Value) -> String {
+        let answer = self.ask("POST /do", job);
+        answer["note"].as_str().unwrap_or_else(|| panic!("{answer}")).to_string()
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+#[test]
+fn only_the_page_that_was_opened_gets_in() {
+    let w = World::new("page-door");
+    let mut page = Page::new(&w);
+    let host = format!("Host: 127.0.0.1:{}\r\n", page.port);
+    assert_eq!(page.raw("GET /", &host, "").0, 200, "nothing secret is in the page itself");
+    for request in ["GET /events", "GET /data?keys", "POST /do"] {
+        assert_eq!(page.raw(request, &host, "").0, 403, "{request}");
+    }
+    assert_eq!(page.raw("POST /enter", &host, &"0".repeat(64)).0, 403);
+    page.enter();
+    assert_eq!(page.raw("POST /enter", &host, &page.code).0, 403, "the address works once");
+    let with = page.headers();
+    assert_eq!(page.raw("GET /data?keys", &with, "").0, 200);
+    let evil = with.clone() + "Origin: https://evil.example\r\n";
+    assert_eq!(page.raw("GET /data?keys", &evil, "").0, 403);
+    let renamed = with.replace("127.0.0.1", "evil.example");
+    assert_eq!(page.raw("GET /data?keys", &renamed, "").0, 403);
+    assert_eq!(page.raw("GET /../../secret", &with, "").0, 404);
+}
+
+#[test]
+fn the_page_shows_and_changes_sessions() {
+    let mut w = World::new("page");
+    w.start("a", &["run", "--model", "opus"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt Build <b>it</b>");
+    w.tell("a", "stop Done. Shall I deploy?");
+    let mut page = Page::new(&w);
+    page.enter();
+
+    let mut events = BufReader::new(page.connect("GET /events", &page.headers(), ""));
+    let mut next = || loop {
+        let mut line = String::new();
+        assert!(events.read_line(&mut line).unwrap() > 0, "the stream ended");
+        if let Ok(state) = serde_json::from_str::<Value>(&line) {
+            return state;
+        }
+    };
+    let state = next();
+    let session = &state["sessions"][0];
+    assert_eq!((session["group"].as_str(), session["model"].as_str()), (Some("needs"), Some("opus")));
+    assert_eq!(session["message"], "Done. Shall I deploy?");
+
+    let tab = session["tab"].clone();
+    let note = page.run(json!({"do": "send", "tabs": [tab], "message": "No, wait"}));
+    assert!(note.contains("getting your message now"), "{note}");
+    w.ready("a", 2);
+    assert!(w.launches("a")[1].iter().any(|a| a == "No, wait"));
+    // The change arrives by itself.
+    while next()["sessions"][0]["group"] != "open" {}
+
+    let gone = page.ask("POST /do", json!({"do": "send", "tabs": ["nobody"]}));
+    assert!(gone["error"].as_str().unwrap().contains("closed"), "{gone}");
+    let strange = page.ask("POST /do", json!({"do": "format"}));
+    assert!(strange["error"].is_string());
+
+    // Without a page there is nothing to do.
+    drop(events);
+    until("the end of the server", || page.server.try_wait().unwrap().is_some());
+}
+
+/// Keys need the keyring of the system on macOS and Linux; tests use plain files there.
+#[test]
+fn the_page_never_tells_a_key() {
+    let w = World::new("page-keys");
+    fs::create_dir_all(w.root.join("state").join("bin")).unwrap();
+    let program = format!("sherd{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(SHERD, w.root.join("state").join("bin").join(program)).unwrap();
+    let mut page = Page::new(&w);
+    page.enter();
+    page.run(json!({"do": "save-key", "name": "SHOP_KEY", "value": "made-up-1234567"}));
+    page.run(json!({"do": "add-account", "name": "work", "apiKey": true}));
+    page.run(json!({"do": "pays", "account": "work", "how": "api-key", "key": "SHOP_KEY"}));
+    let folder = w.root.join("my work; ö");
+    page.run(json!({"do": "use", "account": "work", "folder": folder}));
+
+    let accounts = page.ask("GET /data?accounts", Value::Null);
+    let work = &accounts["accounts"][1];
+    assert_eq!((work["name"].as_str(), work["key"].as_str()), (Some("work"), Some("SHOP_KEY")));
+    assert_eq!(work["folders"].as_array().unwrap().len(), 1);
+    let keys = page.ask("GET /data?keys", Value::Null);
+    assert_eq!(keys["keys"][0]["places"][0]["name"], "account work");
+    assert!(!(accounts.to_string() + &keys.to_string()).contains("made-up"));
+
+    page.run(json!({"do": "disallow", "name": "SHOP_KEY", "project": "account:work"}));
+    page.run(json!({"do": "remove-key", "name": "SHOP_KEY"}));
+    assert_eq!(page.ask("GET /data?keys", Value::Null)["keys"], json!([]));
+    let outside = page.ask("POST /do", json!({"do": "remove-key", "name": r"..\..\x"}));
+    assert!(outside["error"].is_string());
+    page.run(json!({"do": "keep", "days": 365}));
+    page.run(json!({"do": "remove-account", "name": "work"}));
+    assert!(page.ask("GET /data?history", Value::Null)["options"].is_array());
+    assert!(page.ask("GET /data?usage", Value::Null).is_array());
 }

@@ -1,6 +1,6 @@
 [package]
 name = "sessionherd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Session manager for Claude Code: restore every session after a reboot, see which ones need you, switch models in bulk, and let a deputy answer while you are away."
@@ -9,7 +9,7 @@ repository = "https://github.com/msanlisavas/sessionherd"
 readme = "README.md"
 keywords = ["claude-code", "claude", "session-manager", "terminal", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github", "docs/demo.gif"]
+exclude = [".github", "docs/demo.gif", "docs/ui.png"]
 
 [[bin]]
 name = "sherd"
