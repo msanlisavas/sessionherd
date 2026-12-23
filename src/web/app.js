@@ -345,7 +345,11 @@ function Menu({ label, title, items, c = 'pick', up = true, right }) {
 }
 
 const same = (list, field) => list.length && list.every(s => s[field] === list[0][field]) ? list[0][field] : null;
-const shortModel = m => state.models.find(o => m?.includes(o)) || m?.replace(/^claude-/, '') || 'Model';
+/** claude-opus-5-6 is Opus 5.6. */
+function shortModel(m) {
+  const [, name, big, small] = m?.match(/([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)/) || [];
+  return name ? `${name} ${big}${small ? `.${small}` : ''}` : m?.replace(/^claude-/, '') || 'Model';
+}
 
 /** Mode, model and effort of these sessions. */
 function Settings({ list, up, use }) {

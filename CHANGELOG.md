@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.5 - 2026-12-23
+
+- The page shows the model, with its version, and the effort level of every session, also when they were not chosen with sherd
+
 ## 0.3.4 - 2026-12-23
 
 - Fixed: a session that had moved to another folder could look empty on the page, and could not be restarted or get messages, because Claude Code had named a file that does not exist. The conversation itself was never touched
