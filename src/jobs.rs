@@ -168,7 +168,10 @@ impl Job {
                     Some(outer) => {
                         Err(format!("A folder around it belongs to {outer}, so this one still does too"))
                     }
-                    None => Ok(format!("New sessions use the account {account} in {}", paths::with_tilde(&folder))),
+                    None => Ok(format!(
+                        "New sessions use the account {account} in {}",
+                        paths::with_tilde(&folder)
+                    )),
                 }
             }
             Job::SaveKey { name, value, account } => {
