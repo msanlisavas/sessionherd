@@ -288,7 +288,7 @@ fn project_rules(cwd: &Path) -> String {
 }
 
 fn describe(item: &Item, away: &Away) -> Value {
-    let transcript = record::load(&item.tab).map(|r| r.transcript).unwrap_or_default();
+    let transcript = record::load(&item.tab).and_then(|r| claude::file_of(&r)).unwrap_or_default();
     let (task, recent) = claude::conversation(Path::new(&transcript));
     json!({
         "id": item.id,

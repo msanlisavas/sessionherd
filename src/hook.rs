@@ -5,7 +5,7 @@ use crate::{
     record::{self, Record, Status},
 };
 use serde_json::{json, Value};
-use std::io::Read;
+use std::{io::Read, path::Path};
 
 /// Set for claude by the wrapper. Sessions without it are not ours.
 pub const TAB_VAR: &str = "SESSIONHERD_TAB";
@@ -74,6 +74,11 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
     {
         if !value.is_empty() && (name == "SessionStart" || slot.is_empty()) {
             *slot = value;
+        }
+    }
+    if !Path::new(&r.transcript).is_file() {
+        if let Some(path) = claude::file_of(r) {
+            r.transcript = path.to_string_lossy().into_owned();
         }
     }
     if let Some(mode) = event["permission_mode"].as_str() {

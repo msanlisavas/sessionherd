@@ -91,18 +91,28 @@ pub fn status_now(r: &Record) -> Status {
 
 /// Does `--resume` have something to find? Claude writes the file for more than prompts, /clear for one.
 pub fn has_conversation(r: &Record) -> bool {
-    let path = Path::new(&r.transcript);
-    if !r.session_id.is_empty() && path.file_stem().is_some_and(|s| s == r.session_id.as_str()) {
-        return path.is_file();
+    r.prompted && !is_of(Path::new(&r.transcript), r) || file_of(r).is_some()
+}
+
+fn is_of(path: &Path, r: &Record) -> bool {
+    !r.session_id.is_empty() && path.file_stem().is_some_and(|s| s == r.session_id.as_str())
+}
+
+/// The file with the conversation. In a session that went to another folder, Claude Code can name a file there
+/// that does not exist, while it goes on writing to the one in the folder where the session began.
+pub fn file_of(r: &Record) -> Option<PathBuf> {
+    let told = PathBuf::from(&r.transcript);
+    if r.session_id.is_empty() || is_of(&told, r) && told.is_file() {
+        return (!r.session_id.is_empty()).then_some(told);
     }
     let file = format!("{}.jsonl", r.session_id);
-    r.prompted
-        || accounts::dirs()
-            .iter()
-            .filter_map(|d| fs::read_dir(d.join("projects")).ok())
-            .flatten()
-            .flatten()
-            .any(|d| d.path().join(&file).is_file())
+    accounts::dirs()
+        .iter()
+        .filter_map(|d| fs::read_dir(d.join("projects")).ok())
+        .flatten()
+        .flatten()
+        .map(|d| d.path().join(&file))
+        .find(|p| p.is_file())
 }
 
 /// How to start claude.

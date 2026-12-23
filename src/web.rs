@@ -4,7 +4,7 @@
 use crate::{
     accounts, asks, bulk,
     chat::{self, Want},
-    deputy, install,
+    claude, deputy, install,
     jobs::Job,
     keep, keys, paths,
     record::{Record, Status},
@@ -19,7 +19,6 @@ use std::{
     env, fs,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
     process::{self, Stdio},
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, sleep},
@@ -317,11 +316,12 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             )
             .collect();
         let live = matches!(group, "needs" | "open");
-        let size = live.then(|| fs::metadata(&r.transcript).map(|m| m.len()).unwrap_or_default());
+        let file = live.then(|| claude::file_of(r)).flatten().unwrap_or_default();
+        let size = live.then(|| fs::metadata(&file).map(|m| m.len()).unwrap_or_default());
         let doing = (r.status == Status::Working && live).then(|| {
             let known = glances.entry(r.tab.clone()).or_default();
             if Some(known.0) != size {
-                *known = (size.unwrap_or_default(), chat::last(Path::new(&r.transcript)));
+                *known = (size.unwrap_or_default(), chat::last(&file));
             }
             known.1.clone()
         });
