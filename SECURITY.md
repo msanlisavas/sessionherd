@@ -4,7 +4,8 @@ Please report security problems through [GitHub's private reporting](https://git
 
 ## What sessionherd does on your machine
 
-- It makes no network connections. Claude Code, which it starts, does.
+- It makes no connections to other computers. Claude Code, which it starts, does.
+- `sherd ui` runs a small web server while its page is open. It only listens on your own computer (127.0.0.1), on a port that changes every time. The address works once, and every later request needs a secret that only the opened page has. Requests from other websites are refused. The page never receives saved keys. Browser extensions that may read all pages can read this one too, and use it.
 - Records in `~/.sessionherd` contain session names, folders, and the last message or question of each session. On Linux and macOS only your user can read them. On Windows they have the permissions of your user folder.
 - Keys saved with `sherd key` are encrypted by the operating system for your user account. `~/.sessionherd/keys.log` contains the names of used keys and the commands, with the keys taken out.
 - It starts programs without a shell where it can, and quotes folder names and titles where a terminal requires one.

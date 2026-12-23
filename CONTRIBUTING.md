@@ -56,6 +56,9 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/terminal.rs` | Opening tabs per terminal program |
 | `src/ui.rs` | Interactive screen: rows, keys and actions |
 | `src/view.rs` | What the screen looks like |
+| `src/pages.rs` | The pages for usage, accounts, keys and history: what is on them and what Enter does |
+| `src/jobs.rs` | What can be changed from the screen and from the browser page |
+| `src/web.rs`, `src/web/` | `sherd ui`: a small server and its page, without a framework or a build step |
 | `src/deputy.rs`, `src/mcp.rs` | Away mode, report, MCP tools for the deputy |
 | `src/install.rs` | Settings hooks, shell functions, login start, uninstall, doctor |
 | `src/claude.rs` | Finding claude, its live status files, reading conversations |

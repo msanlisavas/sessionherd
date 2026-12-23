@@ -5,6 +5,7 @@ use crate::{
     record::Record,
     repos::{key, tidy},
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -367,13 +368,67 @@ fn list() -> i32 {
     0
 }
 
-fn add(name: &str, pays: Pays) -> Result<i32, String> {
+/// What the pages show.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Overview {
+    /// `default` for the one that every other folder uses.
+    pub name: String,
+    pub dir: String,
+    pub folders: Vec<String>,
+    /// `subscription`, `api-key`, or nothing as long as nobody chose.
+    pub pays: Option<&'static str>,
+    /// The saved key it pays with.
+    pub key: Option<String>,
+    /// Who is signed in, as far as Claude Code wrote that down.
+    pub login: Option<String>,
+}
+
+pub fn overview() -> Vec<Overview> {
+    let config = paths::config();
+    let one = |name: String, dir: &Path, about: PathBuf, folders: Vec<String>| {
+        let place = text(dir);
+        let known: Value = paths::read_json(&about).unwrap_or_default();
+        let pays = pays(&config, &place);
+        Overview {
+            name,
+            dir: paths::with_tilde(&place),
+            folders,
+            pays: pays.map(pays_name),
+            key: saved_key(&config, &place).map(|(key, _)| key).filter(|_| pays == Some(Pays::ApiKey)),
+            login: known["oauthAccount"]["emailAddress"].as_str().map(str::to_string),
+        }
+    };
+    let default = default_dir();
+    let mut out = vec![one("default".into(), &default, paths::user_home().join(".claude.json"), Vec::new())];
+    for a in read(&config) {
+        let folders = a.projects.iter().map(|p| paths::with_tilde(&text(p))).collect();
+        out.push(one(a.name.clone(), &a.dir, a.dir.join(".claude.json"), folders));
+    }
+    out
+}
+
+/// The credential in the environment that may pay although nobody chose that.
+pub fn undecided() -> Option<&'static str> {
+    let config = paths::config();
+    let open = Pays::from(&config[DEFAULT_PAYS]).is_none() || read(&config).iter().any(|a| a.pays.is_none());
+    overriding().filter(|_| open)
+}
+
+/// Can a new account have this name?
+pub fn check_new(name: &str) -> Result<(), String> {
     if !valid(name) {
         return Err("use letters, digits, - and _ for the name of an account".into());
     }
-    if find(name).is_ok() {
-        return Err(format!("there is an account {name} already"));
+    match find(name) {
+        Ok(a) => Err(format!("there is an account {} already", a.name)),
+        Err(_) => Ok(()),
     }
+}
+
+/// Sets up the folder of a new account. True if the folder was there before.
+pub fn create(name: &str, api_key: bool) -> Result<bool, String> {
+    check_new(name)?;
+    let pays = if api_key { Pays::ApiKey } else { Pays::Subscription };
     let dir = paths::user_home().join(format!(".claude-{name}"));
     let known = dir.exists();
     paths::make_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -382,13 +437,18 @@ fn add(name: &str, pays: Pays) -> Result<i32, String> {
         config["accounts"][name] = json!({"dir": text(&dir), "projects": [], "pays": pays_name(pays)});
         Ok(())
     })?;
+    Ok(known)
+}
+
+fn add(name: &str, pays: Pays) -> Result<i32, String> {
+    let known = create(name, pays == Pays::ApiKey)?;
+    let account = find(name)?;
     println!(
         "Added {name}. {} {}.",
         if known { "It uses the existing folder" } else { "It is kept in" },
-        dir.display()
+        account.dir.display()
     );
     println!("Settings, skills and CLAUDE.md of your default account do not apply to it.\n");
-    let account = find(name)?;
     let code = if pays == Pays::ApiKey {
         println!(
             "It pays with ANTHROPIC_API_KEY, or a key of its own: sherd account pays {name} api-key KEYNAME\nThe first session asks whether to use the key: answer Yes."
@@ -414,15 +474,24 @@ fn pays_name(pays: Pays) -> &'static str {
     }
 }
 
-fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
-    let pays = Pays::from(&json!(how)).ok_or("choose one: subscription or api-key")?;
-    let account = if name == "default" { None } else { Some(find(name)?) };
-    if let Some(key) = key {
-        let code = keys::permit(key, &place(account.as_ref().map_or("default", |a| &a.name)))?;
-        if code != 0 {
-            return Ok(code);
-        }
+/// How the default account is told apart from the others.
+fn named(name: &str) -> Result<Option<Account>, String> {
+    if name == "default" {
+        Ok(None)
+    } else {
+        find(name).map(Some)
     }
+}
+
+/// Stands where a key has the folder of a project, for an account that exists.
+pub fn place_of(name: &str) -> Result<String, String> {
+    Ok(place(named(name)?.as_ref().map_or("default", |a| &a.name)))
+}
+
+/// Writes down what pays. A key has to be allowed for the account already.
+pub fn decide(name: &str, how: &str, key: Option<&str>) -> Result<(), String> {
+    let pays = Pays::from(&json!(how)).ok_or("choose one: subscription or api-key")?;
+    let account = named(name)?;
     change(|config| {
         let (place, pays_field, key_field) = match &account {
             Some(a) => (&mut config["accounts"][&a.name], "pays", "key"),
@@ -434,7 +503,19 @@ fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
             None => drop(place.as_object_mut().and_then(|p| p.shift_remove(key_field))),
         }
         Ok(())
-    })?;
+    })
+}
+
+fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
+    let pays = Pays::from(&json!(how)).ok_or("choose one: subscription or api-key")?;
+    let place = place_of(name)?;
+    if let Some(key) = key {
+        let code = keys::permit(key, &place)?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    decide(name, how, key)?;
     match key {
         Some(key) => println!("Sessions of the account {name} now pay with the saved key {key}."),
         None => {
@@ -456,6 +537,10 @@ fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
     Ok(0)
 }
 
+pub fn sign_in(name: &str) -> Result<i32, String> {
+    login(&find(name)?)
+}
+
 fn login(account: &Account) -> Result<i32, String> {
     let claude = claude::find().ok_or("claude was not found in PATH")?;
     println!(
@@ -468,8 +553,16 @@ fn login(account: &Account) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn choose(name: &str, folder: &Path) -> Result<i32, String> {
-    let account = if name == "default" { None } else { Some(find(name)?) };
+/// Gives a folder to an account. Returns the account that still has it because of a folder around it.
+pub fn give(name: &str, folder: &Path) -> Result<Option<String>, String> {
+    if !folder.is_dir() {
+        return Err(format!("there is no folder {}", folder.display()));
+    }
+    take(name, folder)
+}
+
+fn take(name: &str, folder: &Path) -> Result<Option<String>, String> {
+    let account = named(name)?;
     let mut inside = None;
     change(|config| {
         for a in config["accounts"].as_object_mut().into_iter().flatten().map(|(_, a)| a) {
@@ -486,7 +579,16 @@ fn choose(name: &str, folder: &Path) -> Result<i32, String> {
         }
         Ok(())
     })?;
-    if let Some(outer) = inside {
+    Ok(inside)
+}
+
+/// Also when the folder no longer exists.
+pub fn give_back(folder: &str) -> Result<Option<String>, String> {
+    take("default", &tidy(folder))
+}
+
+fn choose(name: &str, folder: &Path) -> Result<i32, String> {
+    if let Some(outer) = give(name, folder)? {
         println!("A folder around it still belongs to {outer}, so this one does too. See: sherd account");
         return Ok(1);
     }
@@ -495,7 +597,9 @@ fn choose(name: &str, folder: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-fn remove(account: &Account) -> Result<i32, String> {
+/// Forgets an account and returns its folder, which stays.
+pub fn detach(name: &str) -> Result<PathBuf, String> {
+    let account = find(name)?;
     install::disconnect(&account.dir)?;
     change(|config| {
         if let Some(accounts) = config["accounts"].as_object_mut() {
@@ -503,6 +607,11 @@ fn remove(account: &Account) -> Result<i32, String> {
         }
         Ok(())
     })?;
+    Ok(account.dir)
+}
+
+fn remove(account: &Account) -> Result<i32, String> {
+    detach(&account.name)?;
     println!("sherd no longer uses {}. Its login and conversations are still in", account.name);
     println!("{}; delete that folder if you do not need them.", account.dir.display());
     Ok(0)

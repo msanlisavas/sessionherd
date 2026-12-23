@@ -5,6 +5,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const BEGIN: &str = "# >>> sessionherd >>>";
@@ -57,6 +58,17 @@ fn skill(text: &str, sherd: &str) -> String {
 /// Someone else's skill of the same name is not ours to change.
 fn foreign_skill(path: &Path) -> bool {
     path.exists() && !fs::read(path).is_ok_and(|b| paths::decode(&b).contains(SKILL_MARK))
+}
+
+/// Set while a screen is shown, which printed lines would spoil.
+pub static QUIET: AtomicBool = AtomicBool::new(false);
+
+macro_rules! tell {
+    ($($text:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            println!($($text)*);
+        }
+    };
 }
 
 fn is_ours(hook: &Value) -> bool {
@@ -397,7 +409,7 @@ fn replace(path: &Path, before: &[u8], after: &[u8]) -> io::Result<()> {
     if let Some(p) = permissions {
         fs::set_permissions(&target, p)?;
     }
-    println!("  changed {}", path.display());
+    tell!("  changed {}", path.display());
     Ok(())
 }
 
@@ -455,14 +467,11 @@ fn add_skills(dir: &Path, sherd: &str) -> Result<(), String> {
     for (name, text) in SKILLS {
         let path = skill_file(dir, name);
         if foreign_skill(&path) {
-            println!(
-                "  ! {} is a skill of yours and was left alone; /{name} is not available.",
-                path.display()
-            );
+            tell!("  ! {} is a skill of yours and was left alone; /{name} is not available.", path.display());
             continue;
         }
         paths::write_atomic(&path, skill(text, sherd)).map_err(|e| format!("{}: {e}", path.display()))?;
-        println!("  added {}", path.display());
+        tell!("  added {}", path.display());
     }
     Ok(())
 }
@@ -497,7 +506,7 @@ pub fn disconnect(dir: &Path) -> Result<(), String> {
     }
     for path in SKILLS.iter().map(|(name, _)| skill_file(dir, name)) {
         if path.exists() && !foreign_skill(&path) && fs::remove_file(&path).is_ok() {
-            println!("  removed {}", path.display());
+            tell!("  removed {}", path.display());
             // Only when nothing else is in it.
             let _ = path.parent().map(fs::remove_dir);
         }

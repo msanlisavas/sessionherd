@@ -74,13 +74,72 @@ fn allowed(key: &Key, project: &str) -> bool {
     key.projects.iter().any(|p| same_folder(p, project))
 }
 
-fn allow(name: &str, project: &str) -> Result<(), String> {
+pub fn allow(name: &str, project: &str) -> Result<(), String> {
     let mut key = vault::get(name)?.ok_or_else(|| format!("there is no key {name}"))?;
     if !allowed(&key, project) {
         key.projects.push(project.to_string());
         vault::set(name, &key)?;
     }
     Ok(())
+}
+
+/// What the pages show. Never the key itself.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Overview {
+    pub name: String,
+    pub projects: Vec<String>,
+    pub hidden: bool,
+    pub error: Option<String>,
+}
+
+pub fn overview() -> Vec<Overview> {
+    let one = |name: String| match vault::get(&name) {
+        Ok(key) => {
+            let key = key?;
+            Some(Overview { name, projects: key.projects, hidden: key.hide, error: None })
+        }
+        Err(e) => Some(Overview { name, error: Some(e), ..Default::default() }),
+    };
+    vault::names().into_iter().filter_map(one).collect()
+}
+
+/// How the lists call a place that may use a key.
+pub fn place_name(place: &str) -> String {
+    match place.strip_prefix(ACCOUNT) {
+        Some(account) => format!("account {}", paths::clean(account)),
+        None => paths::clean(&paths::with_tilde(place)),
+    }
+}
+
+/// Saves what a person typed. Permissions of the old value stay. True if commands may show it.
+pub fn save(name: &str, value: &str, project: Option<&str>) -> Result<bool, String> {
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return Err("nothing was typed".into());
+    }
+    // Whoever pasted the first line of a file expects the rest to be saved too.
+    if value.contains('\n') || value.starts_with("-----BEGIN") {
+        return Err(
+            "only a single line can be saved. Leave an SSH key file where it is and save its passphrase"
+                .into(),
+        );
+    }
+    if let Some(why) = vault::problem() {
+        return Err(why.into());
+    }
+    let mut projects = vault::get(name).ok().flatten().map(|k| k.projects).unwrap_or_default();
+    if let Some(project) = project.filter(|new| !projects.iter().any(|p| same_folder(p, new))) {
+        projects.push(project.to_string());
+    }
+    let short = value.len() < redact::SHORTEST;
+    vault::set(name, &Key { value, projects, hide: !short })?;
+    Ok(short)
+}
+
+pub fn disallow(name: &str, project: &str) -> Result<(), String> {
+    let mut key = vault::get(name)?.ok_or_else(|| format!("there is no key {name}"))?;
+    key.projects.retain(|p| !same_folder(p, project));
+    vault::set(name, &key)
 }
 
 /// The key an account pays with, if the person allowed that.
@@ -110,7 +169,7 @@ pub fn permit(name: &str, account: &str) -> Result<i32, String> {
 }
 
 /// A person at a terminal, not a program and not Claude.
-fn by_hand() -> bool {
+pub fn by_hand() -> bool {
     env::var_os("CLAUDECODE").is_none() && io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
@@ -190,7 +249,7 @@ pub fn main(args: &[String]) -> Result<i32, String> {
     }
 }
 
-pub fn list() -> Result<i32, String> {
+fn list() -> Result<i32, String> {
     let names = vault::names();
     if names.is_empty() {
         println!("No keys saved yet. Save one with: sherd key add NAME");
@@ -688,16 +747,14 @@ fn ask_key(name: &str, project: &str, command: &str) -> bool {
             say("\n  Only a single line can be saved. Leave an SSH key file where it is\n  and paste its passphrase here:\n");
             continue;
         }
-        let short = value.len() < redact::SHORTEST;
         let count = value.chars().count();
-        let mut projects = old.map(|k| k.projects).unwrap_or_default();
-        if !projects.iter().any(|p| same_folder(p, project)) {
-            projects.push(project.to_string());
-        }
-        if let Err(e) = vault::set(name, &Key { value, projects, hide: !short }) {
-            say(&format!("\n\n  ! Not saved: {e}\n"));
-            return false;
-        }
+        let short = match save(name, &value, Some(project)) {
+            Ok(short) => short,
+            Err(e) => {
+                say(&format!("\n\n  ! Not saved: {e}\n"));
+                return false;
+            }
+        };
         say(&format!("\n\n  Saved, {count} characters. It can be used now.\n"));
         if short {
             say("  It is very short, so it cannot be hidden if a command prints it.\n");

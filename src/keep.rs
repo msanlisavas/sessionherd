@@ -1,5 +1,6 @@
 //! `sherd keep`: how long Claude Code keeps conversations. It deletes old ones when it starts, without a word.
 use crate::{accounts, closed, install, paths, record::Record};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -49,7 +50,7 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
-fn named(days: u64) -> String {
+pub fn named(days: u64) -> String {
     match days {
         1 => "1 day".into(),
         365 => "a year".into(),
@@ -86,63 +87,94 @@ fn confirm(question: &str) -> bool {
     io::stdin().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y")
 }
 
-pub fn show() -> i32 {
-    let dirs = used();
-    let mut shortest = u64::MAX;
-    for dir in &dirs {
-        let limit = chosen(dir).unwrap_or(DEFAULT);
-        shortest = shortest.min(limit);
-        if dirs.len() > 1 {
-            println!("{}:", accounts::title_of(dir));
+/// What the pages show, one for each account.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct Kept {
+    pub account: String,
+    pub days: u64,
+    /// The default of Claude Code, because nobody chose.
+    pub undecided: bool,
+    pub bytes: u64,
+    /// Those that go within a week.
+    pub soon: Vec<String>,
+}
+
+pub fn overview() -> Vec<Kept> {
+    let one = |dir: PathBuf| {
+        let days = chosen(&dir).unwrap_or(DEFAULT);
+        let soon = list(&dir, |at| goes_soon(at, days, 7));
+        Kept {
+            account: accounts::title_of(&dir),
+            days,
+            undecided: undecided(&dir),
+            bytes: size(&dir.join("projects")),
+            soon: soon.iter().map(|r| format!("{} · {}", r.folder(), r.title())).collect(),
         }
-        let of = if undecided(dir) { ", its default" } else { "" };
-        println!("Claude Code deletes a conversation {} after it was last used{of}.", named(limit));
-        println!("All of them take {:.1} GB now.", size(&dir.join("projects")) as f64 / 1e9);
-        let soon = list(dir, |at| goes_soon(at, limit, 7));
-        if !soon.is_empty() {
+    };
+    used().into_iter().map(one).collect()
+}
+
+pub fn show() -> i32 {
+    let all = overview();
+    for k in &all {
+        if all.len() > 1 {
+            println!("{}:", k.account);
+        }
+        let of = if k.undecided { ", its default" } else { "" };
+        println!("Claude Code deletes a conversation {} after it was last used{of}.", named(k.days));
+        println!("All of them take {:.1} GB now.", k.bytes as f64 / 1e9);
+        if !k.soon.is_empty() {
             println!("\nThese go within a week:");
-            for r in soon.iter().take(10) {
-                println!("  {} · {}", r.folder(), r.title());
+            for title in k.soon.iter().take(10) {
+                println!("  {title}");
             }
-            if soon.len() > 10 {
-                println!("  and {} more", soon.len() - 10);
+            if k.soon.len() > 10 {
+                println!("  and {} more", k.soon.len() - 10);
             }
         }
         println!();
     }
-    if shortest < 365 && confirm("Keep conversations for a year instead?") {
+    if all.iter().any(|k| k.days < 365) && confirm("Keep conversations for a year instead?") {
         return set(365, false);
     }
     println!("To change it: sherd keep <days>, for example sherd keep 365");
     0
 }
 
+/// How many conversations a shorter time would delete at the next start.
+pub fn would_delete(days: u64) -> usize {
+    let shorter = used().into_iter().filter(|d| days < chosen(d).unwrap_or(DEFAULT));
+    shorter.map(|d| list(&d, |at| days_old(at) >= days).len()).sum()
+}
+
 /// The same for all accounts.
-pub fn set(days: u64, yes: bool) -> i32 {
-    let dirs = used();
-    let mut lost = 0;
-    let mut longer = false;
-    for dir in &dirs {
-        let now = chosen(dir).unwrap_or(DEFAULT);
-        longer |= days > now;
-        if days < now {
-            lost += list(dir, |at| days_old(at) >= days).len();
-        }
+pub fn choose(days: u64) -> Result<String, String> {
+    if !(1..=36_500).contains(&days) {
+        return Err("give a number of days from 1 to 36500".into());
     }
-    if lost > 0 && !yes {
+    for dir in used() {
+        install::change_settings(&dir, |settings| settings[NAME] = json!(days))?;
+    }
+    Ok(format!("Conversations are now kept for {} after they were last used.", named(days)))
+}
+
+pub fn set(days: u64, yes: bool) -> i32 {
+    let longer = used().iter().any(|d| days > chosen(d).unwrap_or(DEFAULT));
+    let lost = if yes { 0 } else { would_delete(days) };
+    if lost > 0 {
         println!("Claude Code would delete {lost} conversations the next time it starts.");
         if !confirm("Go on?") {
             println!("Nothing was changed. To do it anyway: sherd keep {days} --yes");
             return 1;
         }
     }
-    for dir in &dirs {
-        if let Err(e) = install::change_settings(dir, |settings| settings[NAME] = json!(days)) {
+    match choose(days) {
+        Ok(done) => println!("{done}"),
+        Err(e) => {
             eprintln!("sherd: {e}");
             return 1;
         }
     }
-    println!("Conversations are now kept for {} after they were last used.", named(days));
     if longer {
         println!("They need more space over time; sherd keep shows how much.");
     }

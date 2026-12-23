@@ -1,0 +1,436 @@
+//! `sherd ui`: the same as the screen, as a page in the browser. A small server runs for as long as the page
+//! is open. Whoever can talk to it can give orders to sessions, so it only listens on this computer, only
+//! answers the page it opened itself, and never tells what a saved key is.
+use crate::{
+    accounts, bulk,
+    jobs::Job,
+    keep, keys, paths,
+    record::{Record, Status},
+    repos, sys, terminal,
+    ui::{App, Kind, Row},
+    usage, view,
+    wrapper::Command,
+};
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    process::{self, Stdio},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
+
+const HTML: &str = include_str!("web/index.html");
+const CSS: &str = include_str!("web/app.css");
+const SCRIPT: &str = include_str!("web/app.js");
+
+/// Nothing from elsewhere, no text that turns into a script, and no other page around this one.
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const HEAD_LIMIT: u64 = 16 * 1024;
+const BODY_LIMIT: usize = 256 * 1024;
+/// More connections than one person's pages need are closed at once.
+const MOST: usize = 40;
+
+#[derive(Default)]
+struct Shared {
+    /// Counts up whenever `text` changes.
+    version: u64,
+    text: String,
+    /// Pages that are open now.
+    pages: usize,
+    connections: usize,
+    /// When the last page was closed, or the start.
+    alone: Option<Instant>,
+    /// Works once: it is in the address the browser is started with, where others may see it.
+    code: Option<String>,
+}
+
+struct Server {
+    port: u16,
+    /// Every request but the first has to have it.
+    token: String,
+    shared: Mutex<Shared>,
+    changed: Condvar,
+    /// One change at a time.
+    working: Mutex<()>,
+}
+
+fn secret() -> io::Result<String> {
+    Ok(sys::random()?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Takes the same time wherever the difference is.
+fn equal(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |all, (x, y)| all | (x ^ y)) == 0
+}
+
+struct Request {
+    method: String,
+    path: String,
+    host: String,
+    origin: Option<String>,
+    token: String,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &TcpStream) -> Option<Request> {
+    let mut reader = BufReader::new(stream.take(HEAD_LIMIT));
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut words = line.split_whitespace();
+    let (method, path) = (words.next()?.to_string(), words.next()?.to_string());
+    let mut r =
+        Request { method, path, host: String::new(), origin: None, token: String::new(), body: Vec::new() };
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "host" => r.host = value.into(),
+            "origin" => r.origin = Some(value.into()),
+            "x-sherd" => r.token = value.into(),
+            "content-length" => length = value.parse().ok().filter(|n| *n <= BODY_LIMIT)?,
+            _ => {}
+        }
+    }
+    r.body = vec![0; length];
+    reader.get_mut().set_limit(length as u64);
+    reader.read_exact(&mut r.body).ok()?;
+    Some(r)
+}
+
+fn head(status: &str, kind: &str, length: Option<usize>) -> String {
+    let length = length.map_or(String::new(), |n| format!("Content-Length: {n}\r\n"));
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}; charset=utf-8\r\n{length}Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\nContent-Security-Policy: {POLICY}\r\n\r\n"
+    )
+}
+
+fn reply(mut stream: &TcpStream, status: &str, kind: &str, body: &str) -> io::Result<()> {
+    stream.write_all((head(status, kind, Some(body.len())) + body).as_bytes())?;
+    stream.flush()
+}
+
+fn reply_json(stream: &TcpStream, status: &str, value: Value) -> io::Result<()> {
+    reply(stream, status, "application/json", &value.to_string())
+}
+
+impl Server {
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_ours(&self, r: &Request) -> bool {
+        // Another name for this computer is a trick of a website to get in here.
+        let known = [format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
+        known.contains(&r.host) && r.origin.as_ref().is_none_or(|o| *o == format!("http://{}", r.host))
+    }
+
+    fn serve(&self, stream: &TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let Some(r) = read_request(stream) else {
+            return reply(stream, "400 Bad Request", "text/plain", "");
+        };
+        if !self.is_ours(&r) {
+            return reply(stream, "403 Forbidden", "text/plain", "");
+        }
+        let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+        match (r.method.as_str(), path) {
+            ("GET", "/") => return reply(stream, "200 OK", "text/html", HTML),
+            ("GET", "/app.css") => return reply(stream, "200 OK", "text/css", CSS),
+            ("GET", "/app.js") => return reply(stream, "200 OK", "text/javascript", SCRIPT),
+            ("POST", "/enter") => {
+                let given = String::from_utf8_lossy(&r.body).into_owned();
+                let mut shared = self.shared();
+                if shared.code.as_ref().is_some_and(|c| equal(c, &given)) {
+                    shared.code = None;
+                    shared.alone = Some(Instant::now());
+                    drop(shared);
+                    return reply_json(stream, "200 OK", json!({"token": self.token}));
+                }
+                drop(shared);
+                return reply(stream, "403 Forbidden", "text/plain", "");
+            }
+            _ => {}
+        }
+        if !equal(&r.token, &self.token) {
+            return reply(stream, "403 Forbidden", "text/plain", "");
+        }
+        match (r.method.as_str(), path) {
+            ("GET", "/events") => self.events(stream),
+            ("GET", "/data") => match data(query) {
+                Some(value) => reply_json(stream, "200 OK", value),
+                None => reply(stream, "404 Not Found", "text/plain", ""),
+            },
+            ("POST", "/do") => {
+                let result = match serde_json::from_slice::<Job>(&r.body) {
+                    Ok(job) => {
+                        let _one = self.working.lock().unwrap_or_else(PoisonError::into_inner);
+                        job.run()
+                    }
+                    Err(_) => Err("the page and sherd do not fit together. Reload the page".into()),
+                };
+                let value = match result {
+                    Ok(note) => json!({"note": note}),
+                    Err(error) => json!({"error": error}),
+                };
+                reply_json(stream, "200 OK", value)
+            }
+            _ => reply(stream, "404 Not Found", "text/plain", ""),
+        }
+    }
+
+    /// One line whenever something changed. An empty one now and then finds out whether the page is still there.
+    fn events(&self, mut stream: &TcpStream) -> io::Result<()> {
+        stream.write_all(head("200 OK", "application/x-ndjson", None).as_bytes())?;
+        self.shared().pages += 1;
+        self.changed.notify_all();
+        let mut seen = 0;
+        let result = loop {
+            let shared = self.shared();
+            let (shared, _) = self
+                .changed
+                .wait_timeout_while(shared, Duration::from_secs(4), |s| s.version == seen)
+                .unwrap_or_else(PoisonError::into_inner);
+            let line = if shared.version == seen { "\n".into() } else { shared.text.clone() + "\n" };
+            seen = shared.version;
+            drop(shared);
+            if let Err(e) = stream.write_all(line.as_bytes()) {
+                break Err(e);
+            }
+        };
+        let mut shared = self.shared();
+        shared.pages -= 1;
+        shared.alone = Some(Instant::now());
+        result
+    }
+
+    /// Looks what the sessions do, as long as somebody looks at the page.
+    fn watch(&self) {
+        let mut app = App::for_page();
+        loop {
+            let shared = self.shared();
+            drop(self.changed.wait_while(shared, |s| s.pages == 0).unwrap_or_else(PoisonError::into_inner));
+            app.load();
+            let text = state(&app).to_string();
+            let mut shared = self.shared();
+            if shared.text != text {
+                shared.text = text;
+                shared.version += 1;
+                self.changed.notify_all();
+            }
+            drop(shared);
+            sleep(Duration::from_millis(1000));
+        }
+    }
+
+    /// Nobody has had the page open for a while. A reload takes a moment, and so does a browser that starts.
+    fn done(&self) -> bool {
+        let shared = self.shared();
+        let patience = if shared.code.is_some() { 300 } else { paths::secs("SESSIONHERD_UI_SECS", 12) };
+        shared.pages == 0 && shared.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(patience))
+    }
+}
+
+/// The sessions as the page shows them, in the order of the screen.
+fn state(app: &App) -> Value {
+    let one = |r: &Record, group: &str, text: String| {
+        json!({
+            "tab": r.tab, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
+            "title": r.title(), "account": accounts::name_of(r.config_dir.as_deref()),
+            "text": text, "status": r.status, "at": r.status_at,
+            "model": r.model, "effort": r.effort,
+            "locked": r.status == Status::Waiting, "asking": r.asking,
+            "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).is_some(),
+            "message": r.error.as_ref().or(r.question.as_ref()).unwrap_or(&r.last_message),
+        })
+    };
+    let sessions: Vec<Value> = app
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Open(r) if bulk::needs_you(r) => Some(one(r, "needs", view::state(r))),
+            Row::Open(r) => Some(one(r, "open", view::state(r))),
+            Row::Cut(r) => Some(one(r, "cut", bulk::cut_label(r))),
+            Row::Closed(r) => Some(one(r, "closed", String::new())),
+            Row::Outside(l) => Some(json!({
+                "tab": format!("pid {}", l.pid), "group": "outside", "title": l.name,
+                "folder": Record { cwd: l.cwd.clone(), ..Default::default() }.folder(),
+                "place": paths::with_tilde(&l.cwd),
+            })),
+            Row::Setup | Row::New | Row::Reopen { .. } => None,
+        })
+        .collect();
+    json!({
+        "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
+        "models": Kind::Model.options(), "efforts": Kind::Effort.options(),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// What the other parts of the page ask for when they are opened.
+fn data(what: &str) -> Option<Value> {
+    Some(match what {
+        "usage" => json!(usage::overview(5)),
+        "week" => json!(usage::overview(7 * 24)),
+        "accounts" => {
+            json!({"accounts": accounts::overview(), "overriding": accounts::undecided(), "keys": crate::vault::names()})
+        }
+        "keys" => {
+            let of = |k: keys::Overview| {
+                let places: Vec<Value> =
+                    k.projects.iter().map(|p| json!({"id": p, "name": keys::place_name(p)})).collect();
+                json!({"name": k.name, "places": places, "hidden": k.hidden, "error": k.error})
+            };
+            json!({"keys": keys::overview().into_iter().map(of).collect::<Vec<_>>()})
+        }
+        "history" => {
+            let days = [30, 90, 365, 3650];
+            let options: Vec<Value> = days
+                .iter()
+                .map(|d| json!({"days": d, "name": keep::named(*d), "deletes": keep::would_delete(*d)}))
+                .collect();
+            let all: Vec<Value> = keep::overview()
+                .into_iter()
+                .map(|k| json!({"name": keep::named(k.days), "kept": k}))
+                .collect();
+            json!({"accounts": all, "options": options})
+        }
+        "repos" => {
+            let one = |r: repos::Repo| {
+                json!({"name": r.name(), "place": r.place(), "path": r.path, "used": r.used,
+                       "shown": paths::with_tilde(&r.path.to_string_lossy())})
+            };
+            json!(repos::all().into_iter().map(one).collect::<Vec<_>>())
+        }
+        _ => return None,
+    })
+}
+
+fn open_browser(url: &str) -> bool {
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    let mut command = process::Command::new(program);
+    command.args(args).arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.spawn().is_ok()
+}
+
+/// Returns when the page was closed.
+pub fn run(open: bool) -> i32 {
+    // The page can do what only a person may do, such as deleting keys.
+    let person = env::var_os("CLAUDECODE").is_none() || cfg!(debug_assertions);
+    if !open && !person {
+        eprintln!("sherd: only a person can use --no-open, in a terminal of their own");
+        return 2;
+    }
+    let start = || -> io::Result<(TcpListener, Server, String)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let code = secret()?;
+        let url = format!("http://127.0.0.1:{port}/#{code}");
+        let shared = Shared { code: Some(code), alone: Some(Instant::now()), ..Default::default() };
+        let server = Server {
+            port,
+            token: secret()?,
+            shared: Mutex::new(shared),
+            changed: Condvar::new(),
+            working: Mutex::new(()),
+        };
+        Ok((listener, server, url))
+    };
+    let (listener, server, url) = match start() {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("sherd: {e}");
+            return 1;
+        }
+    };
+    // It lives as long as the threads, which end with the program or stay without anyone to serve.
+    let server: &'static Server = Box::leak(Box::new(server));
+    if open && !open_browser(&url) {
+        eprintln!("sherd: no browser could be started. Open the address below yourself.");
+    }
+    if open {
+        println!("sherd is open in your browser. Close the page or press Ctrl+C here to end it.");
+    }
+    if !open || person && io::stdout().is_terminal() {
+        println!("If no page opens, use this address. It works once:\n\n  {url}\n");
+    }
+    if terminal::detect() == terminal::Terminal::None {
+        println!("Sessions cannot be opened from the page here: no terminal that sherd knows was found.");
+    }
+    thread::spawn(move || server.watch());
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut shared = server.shared();
+            if shared.connections >= MOST {
+                continue;
+            }
+            shared.connections += 1;
+            drop(shared);
+            thread::spawn(move || {
+                let _ = server.serve(&stream);
+                server.shared().connections -= 1;
+            });
+        }
+    });
+    while !server.done() {
+        sleep(Duration::from_millis(500));
+    }
+    println!("The page was closed.");
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_its_own_page_gets_in() {
+        let server = Server {
+            port: 4000,
+            token: "t".into(),
+            shared: Default::default(),
+            changed: Condvar::new(),
+            working: Mutex::new(()),
+        };
+        let ours = |host: &str, origin: Option<&str>| {
+            server.is_ours(&Request {
+                method: "GET".into(),
+                path: "/".into(),
+                host: host.into(),
+                origin: origin.map(Into::into),
+                token: String::new(),
+                body: Vec::new(),
+            })
+        };
+        assert!(ours("127.0.0.1:4000", None) && ours("localhost:4000", Some("http://localhost:4000")));
+        assert!(!ours("evil.example:4000", None), "a website that points its name here");
+        assert!(!ours("127.0.0.1:4000", Some("https://evil.example")));
+        assert!(!ours("127.0.0.1:4000", Some("null")));
+        assert!(!ours("", None));
+    }
+
+    #[test]
+    fn secrets_differ() {
+        let (a, b) = (secret().unwrap(), secret().unwrap());
+        assert!(a.len() == 64 && a != b);
+        assert!(equal(&a, &a.clone()) && !equal(&a, &b) && !equal(&a, ""));
+    }
+}
