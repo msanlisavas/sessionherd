@@ -44,6 +44,9 @@ fn main() {
     log(&dir, &format!("args {}", json!(args)));
     log(&dir, &format!("key {}", env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "none".into())));
     log(&dir, &format!("config {}", env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| "default".into())));
+    if env::var_os("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG").is_some() {
+        log(&dir, "no account dialog");
+    }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
     let resumed = after("--resume");
     let id = resumed.clone().or_else(|| after("--session-id")).expect("a session id");
@@ -100,6 +103,25 @@ fn main() {
                 "PostToolUse",
                 json!({"tool_name": "Edit", "tool_input": {"file_path": text}}),
             ),
+            // The account has used up its limit until then.
+            "limit" => {
+                let config = env::var("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+                let config = config.unwrap_or_else(|_| Path::new(&env::var("HOME").unwrap()).join(".claude"));
+                let project = config.join("projects").join("fake-project");
+                fs::create_dir_all(&project).unwrap();
+                let message = "You've hit your session limit";
+                let entry = json!({
+                    "type": "assistant", "isApiErrorMessage": true, "error": "rate_limit", "sessionId": id,
+                    "message": {"content": [{"type": "text", "text": message}]},
+                    "quotaLimits": {"status": "rejected", "rateLimitType": "five_hour",
+                                    "resetsAt": text.parse::<u64>().unwrap()},
+                });
+                let mut f = fs::OpenOptions::new();
+                let mut f = f.create(true).append(true).open(project.join(format!("{id}.jsonl"))).unwrap();
+                f.write_all(format!("{entry}\n").as_bytes()).unwrap();
+                let failure = json!({"error": "rate_limit", "last_assistant_message": message});
+                hook(&dir, &id, "StopFailure", failure);
+            }
             "exit" => {
                 hook(&dir, &id, "SessionEnd", json!({"reason": "prompt_input_exit"}));
                 return;

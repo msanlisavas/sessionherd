@@ -120,6 +120,7 @@ fn time(text: &str) -> Option<u64> {
 
 struct Answer {
     id: String,
+    at: u64,
     model: String,
     cost: Cost,
 }
@@ -143,7 +144,7 @@ fn answers(bytes: &[u8], since: u64) -> Vec<Answer> {
         match out.iter_mut().rev().take(50).find(|a| a.id == id) {
             Some(same) if same.cost.total() < cost.total() => same.cost = cost,
             Some(_) => {}
-            None => out.push(Answer { id, model, cost }),
+            None => out.push(Answer { id, at, model, cost }),
         }
     }
     out
@@ -227,7 +228,12 @@ fn collect(dir: &Path, since: u64) -> HashMap<PathBuf, Session> {
     let mut seen = std::collections::HashSet::new();
     let mut out: HashMap<PathBuf, Session> = HashMap::new();
     for (_, session, sub, list) in found {
+        // Each account has all of a conversation that went from one to the other, but paid only for its part.
+        let moves = accounts::moves(&session.file_stem().unwrap_or_default().to_string_lossy());
         for a in list {
+            if !accounts::Move::was_in(&moves, dir, a.at) {
+                continue;
+            }
             if !seen.insert(a.id) {
                 continue;
             }

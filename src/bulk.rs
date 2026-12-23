@@ -2,7 +2,7 @@
 use crate::{
     accounts, claude,
     closed::{self, Closed},
-    paths,
+    groups, limits, paths,
     paths::short,
     record::{self, Record, Status},
     terminal,
@@ -17,6 +17,7 @@ pub fn label(r: &Record) -> String {
         Status::Working => "working".into(),
         Status::Waiting => format!("needs you: {}", r.question.as_deref().unwrap_or("a question")),
         Status::Background => "background command running".into(),
+        Status::Idle if r.limit.is_some() => limits::label(r).unwrap_or_default(),
         Status::Idle if r.error.is_some() => format!("error: {}", r.error.as_deref().unwrap_or_default()),
         Status::Idle if r.asking => format!("asks: {}", last_line(&r.last_message)),
         Status::Idle if r.left.is_some() => "restored, not continued yet".into(),
@@ -48,6 +49,7 @@ pub fn mark(r: &Record) -> char {
         Status::Working => '*',
         Status::Waiting => '?',
         Status::Background => '~',
+        Status::Idle if limits::handled(r) => '-',
         Status::Idle if r.asking || r.error.is_some() => '?',
         Status::Idle => '-',
     }
@@ -84,10 +86,21 @@ fn select(names: &[String]) -> Result<Vec<Record>, String> {
 }
 
 fn pick(all: Vec<Record>, names: &[String]) -> Result<Vec<Record>, String> {
-    if let Some(unknown) = names.iter().find(|n| !all.iter().any(|r| r.matches(n))) {
+    // Groups have an @ in front, so that they are not mistaken for a folder.
+    let of = groups::all();
+    let fits = |r: &Record, n: &String| match n.strip_prefix('@') {
+        Some(group) => of.get(&r.session_id).is_some_and(|g| g.to_lowercase() == group.to_lowercase()),
+        None => r.matches(n),
+    };
+    if let Some(unknown) = names.iter().find(|n| !all.iter().any(|r| fits(r, n))) {
         return Err(format!("no session or folder is called \"{unknown}\""));
     }
-    Ok(all.into_iter().filter(|r| names.is_empty() || names.iter().any(|n| r.matches(n))).collect())
+    Ok(all.into_iter().filter(|r| names.is_empty() || names.iter().any(|n| fits(r, n))).collect())
+}
+
+/// The conversations of the open sessions with these names.
+pub fn sessions(names: &[String]) -> Result<Vec<String>, String> {
+    Ok(pick(managed(), names)?.into_iter().map(|r| r.session_id).collect())
 }
 
 fn confirmed(yes: bool) -> bool {
@@ -137,6 +150,9 @@ pub fn find_one(wanted: &str) -> Result<String, String> {
 pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
     let old = targets.iter().filter(|r| r.wrapper_version.is_empty()).count();
     let new = command.mode.is_some() || command.stop;
+    if command.account.is_some() && targets.iter().any(|r| !r.runs_since(0, 4)) {
+        return Some("sessions that began with an older sherd cannot move to another account. Close and reopen them once, then this works".into());
+    }
     (new && old > 0).then(|| {
         format!(
             "{old} of these sessions began with an older sherd. Close and reopen them once, then this works"
@@ -319,7 +335,8 @@ pub fn status(as_json: bool) -> i32 {
             json!({
                 "tab": r.tab, "session_id": r.session_id, "name": r.name, "cwd": r.cwd,
                 "state": state, "status": r.status, "asking": r.asking, "question": r.question,
-                "error": r.error, "model": r.model, "effort": r.effort,
+                "error": r.error,
+                "limit": r.limit, "model": r.model, "effort": r.effort,
                 "queued": Command::pending(&r.tab).is_some(), "status_at": r.status_at,
             })
         };
@@ -377,7 +394,10 @@ pub fn unmanaged_row(l: &claude::Live) -> String {
 }
 
 pub fn age(ms: u64) -> String {
-    let s = paths::now_ms().saturating_sub(ms) / 1000;
+    span(paths::now_ms().saturating_sub(ms) / 1000)
+}
+
+pub fn span(s: u64) -> String {
     match s {
         0..=59 => format!("{s}s"),
         60..=3599 => format!("{}m", s / 60),

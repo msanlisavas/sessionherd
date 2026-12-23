@@ -26,6 +26,9 @@ Use the Bash tool. Always start it exactly like this, quotes included: {{sherd}}
 | `effort <level> --yes` | `low`, `medium`, `high`, `xhigh` or `max` |
 | `restart --yes` | Relaunches, for example after a Claude Code update |
 | `send "<text>" --yes` | Sends the same message to the sessions |
+| `task <session> "<text>"` | Puts something on the list of a session, which starts it when the rest is done. Without a text it shows the list |
+| `find <words>` | Conversations in which all these words were said, also old ones |
+| `group <group> <names>` | Puts sessions in a group. `@group` then works like a name |
 | `apply` | Does what is queued without waiting for a quiet keyboard |
 | `usage` | Which sessions used the limit in the last 5 hours and why. `--week` for 7 days |
 | `keep` | How long Claude Code keeps conversations and which go soon. `keep 365` changes it |

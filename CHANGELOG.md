@@ -2,6 +2,18 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.0 - 2026-12-23
+
+- At a usage limit, sessions can go on by themselves after the reset, or go on with another account of yours, conversation included. Both are off until you choose them: on the page under Accounts, or with `sherd account limit`
+- `sherd account move`, and "Move to another account" on the page
+- Changes: the page shows which files a session has changed, line by line
+- Task lists: a session does one thing after the other and stops at a question. On the page, or with `sherd task`
+- Search in all conversations, also old ones: `Ctrl+K` on the page, or `sherd find`
+- Saved messages, sent with one click to one or more sessions
+- Groups of sessions, to message or change together. In a terminal, `@name` stands for a group
+
+Sessions that are open during the update have to be closed and reopened once before they can have a task list, go on after a limit or change their account.
+
 ## 0.3.5 - 2026-12-23
 
 - The page shows the model, with its version, and the effort level of every session, also when they were not chosen with sherd

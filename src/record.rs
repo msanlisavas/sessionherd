@@ -1,8 +1,9 @@
 //! One JSON file per tab: everything needed to bring the session back.
 use crate::{
+    limits::Reached,
     names,
     paths::{self, now_ms},
-    sys,
+    sys, tasks,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,6 +48,10 @@ pub struct Record {
     pub last_message: String,
     pub first_prompt: String,
     pub error: Option<String>,
+    /// The error is that the account has used up its limit.
+    pub limit: Option<Reached>,
+    /// Somebody stopped it in the middle of its work. Its task list waits until they write to it.
+    pub halted: bool,
     pub transcript: String,
     /// `CLAUDE_CONFIG_DIR` of its account. Empty for the default, nothing in records of older versions.
     pub config_dir: Option<String>,
@@ -133,6 +138,12 @@ impl Record {
     /// Was in the middle of something when it was cut.
     pub fn unfinished(&self) -> bool {
         self.status != Status::Idle || self.asking || self.error.is_some()
+    }
+
+    /// Is the sherd in its tab this version or a newer one? It stays the one the tab was opened with.
+    pub fn runs_since(&self, major: u32, minor: u32) -> bool {
+        let mut parts = self.wrapper_version.split('.').map(|n| n.parse().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (major, minor)
     }
 
     pub fn matches(&self, wanted: &str) -> bool {
@@ -232,6 +243,9 @@ pub fn command_path(tab: &str) -> PathBuf {
 
 pub fn remove(tab: &str) {
     let _ = fs::remove_file(command_path(tab));
+    if let Some(r) = load(tab) {
+        tasks::put_aside(tab, &r.session_id);
+    }
     let _ = fs::remove_file(path(tab));
 }
 

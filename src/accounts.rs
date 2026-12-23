@@ -1,15 +1,16 @@
 //! Several Claude accounts side by side. Claude Code keeps an account, its settings and its conversations
 //! in one folder, chosen with `CLAUDE_CONFIG_DIR`. sherd picks the folder that belongs to the project.
 use crate::{
-    claude, hook, install, keys, paths,
-    record::Record,
+    bulk, claude, hook, install, keys, limits, paths,
+    record::{self, Record},
     repos::{key, tidy},
+    wrapper,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -73,6 +74,15 @@ fn read(config: &Value) -> Vec<Account> {
 
 pub fn all() -> Vec<Account> {
     read(&paths::config())
+}
+
+/// For a choice between them: nothing if there is only one.
+pub fn names() -> Vec<String> {
+    let others: Vec<String> = all().into_iter().map(|a| a.name).collect();
+    if others.is_empty() {
+        return others;
+    }
+    std::iter::once("default".to_string()).chain(others).collect()
 }
 
 fn default_dir() -> PathBuf {
@@ -268,6 +278,11 @@ pub fn name_of(config_dir: Option<&str>) -> Option<String> {
     all().into_iter().find(|a| is(&a.dir, dir)).map(|a| a.name)
 }
 
+/// The folder of the account that every other project uses, in either spelling.
+pub fn is_default(config_dir: &str) -> bool {
+    config_dir.is_empty() || key(&tidy(config_dir)) == key(&default_dir())
+}
+
 /// The account of this program's own environment.
 pub fn current_name() -> Option<String> {
     name_of(env::var(VAR).ok().as_deref())
@@ -281,10 +296,203 @@ pub fn title_of(dir: &Path) -> String {
     }
 }
 
+/// The name as it was given to the account.
+pub fn known(name: &str) -> Result<String, String> {
+    Ok(named(name)?.map_or("default".into(), |a| a.name))
+}
+
+fn dir_of(name: &str) -> Result<PathBuf, String> {
+    Ok(named(name)?.map_or_else(default_dir, |a| a.dir))
+}
+
+/// What Claude Code knows about an account. For the default one it is next to the folder, not in it.
+fn about(dir: &Path) -> PathBuf {
+    match key(dir) == key(&default_dir()) {
+        true => paths::user_home().join(".claude.json"),
+        false => dir.join(".claude.json"),
+    }
+}
+
+/// Can this account go on with the work of another one? Only with a login of its own: an API key costs extra.
+pub fn can_stand_in(name: &str) -> Result<(), String> {
+    let dir = dir_of(name)?;
+    if pays(&paths::config(), &text(&dir)) == Some(Pays::ApiKey) {
+        return Err(format!("{name} pays with an API key, which has no limit to switch at"));
+    }
+    if let Some(key) = overriding().filter(|_| pays(&paths::config(), &text(&dir)).is_none()) {
+        return Err(format!(
+            "{key} may pay for {name}. Choose first: sherd account pays {name} subscription"
+        ));
+    }
+    let known: Value = paths::read_json(&about(&dir)).unwrap_or_default();
+    match known["oauthAccount"].is_object() {
+        true => Ok(()),
+        false => Err(format!("nobody is signed in to {name}. Do that first: sherd account login {name}")),
+    }
+}
+
+/// Lets another account go on with the conversation of a tab whose claude has ended. The old account keeps
+/// its copy.
+pub fn carry(tab: &str, to: &str) -> Result<(), String> {
+    let r = record::load(tab).ok_or("the session is gone")?;
+    let dir = dir_of(to)?;
+    let is_default = key(&dir) == key(&default_dir());
+    let from = r.config_dir.clone().unwrap_or_else(|| of_transcript(Path::new(&r.transcript)));
+    let from = if from.is_empty() { default_dir() } else { tidy(&from) };
+    if key(&from) == key(&dir) {
+        return Ok(());
+    }
+    let mut transcript = None;
+    if let Some(source) = claude::file_of(&r) {
+        let project = source.parent().and_then(Path::file_name).ok_or("its conversation has no folder")?;
+        let target = dir.join("projects").join(project).join(format!("{}.jsonl", r.session_id));
+        let copy = || -> io::Result<()> {
+            // What its subagents and long commands wrote, and the files to go back to.
+            copy_folder(&source.with_extension(""), &target.with_extension(""))?;
+            let files = |d: &Path| d.join("file-history").join(&r.session_id);
+            copy_folder(&files(&from), &files(&dir))?;
+            copy_conversation(&source, &target)
+        };
+        copy().map_err(|e| format!("its conversation could not be copied: {e}"))?;
+        transcript = Some(target);
+    }
+    // Without this Claude Code asks about the folder and waits. The user has trusted it with the old account.
+    let _ = pass_trust(&about(&from), &about(&dir), &r.cwd);
+    record::update(tab, |r| {
+        // That was the limit of the other one.
+        r.limit = None;
+        r.error = None;
+        r.config_dir = Some(if is_default { String::new() } else { text(&dir) });
+        if let Some(path) = &transcript {
+            r.transcript = text(path);
+        }
+        true
+    })
+    .ok_or("its record could not be written")?;
+    let mut moves = moves(&r.session_id);
+    moves.push(Move { at: paths::now_ms(), from: key(&from), to: key(&dir) });
+    let _ = paths::write_json(&moved_file(&r.session_id), &moves);
+    Ok(())
+}
+
+/// When a conversation went from one account's folder to another's.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Move {
+    pub at: u64,
+    from: String,
+    to: String,
+}
+
+impl Move {
+    /// Which of these folders did the conversation belong to at this time?
+    pub fn was_in(moves: &[Move], dir: &Path, at: u64) -> bool {
+        match moves.iter().rfind(|m| m.at <= at) {
+            Some(m) => m.to == key(dir),
+            None => moves.first().is_none_or(|m| m.from == key(dir)),
+        }
+    }
+}
+
+fn moved_file(session: &str) -> PathBuf {
+    paths::state().join("moved").join(format!("{session}.json"))
+}
+
+pub fn moves(session: &str) -> Vec<Move> {
+    paths::read_json(&moved_file(session)).unwrap_or_default()
+}
+
+/// Did the person let another account go on with this conversation than the one it was made with?
+pub fn was_moved(session: &str) -> bool {
+    !session.is_empty() && moved_file(session).exists()
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_dir() || fs::canonicalize(from).ok().is_some_and(|f| fs::canonicalize(to).ok() == Some(f)) {
+        return Ok(());
+    }
+    paths::make_dir(to)?;
+    for e in fs::read_dir(from)? {
+        let (e, kind) = e.and_then(|e| e.file_type().map(|kind| (e, kind)))?;
+        let target = to.join(e.file_name());
+        if kind.is_dir() {
+            copy_folder(&e.path(), &target)?;
+        } else if kind.is_file() {
+            let size = |p: &Path| fs::metadata(p).ok().map(|m| m.len());
+            if size(&target) != size(&e.path()) {
+                fs::copy(e.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whole or not at all. A copy that went on in another way is kept under another name.
+fn copy_conversation(source: &Path, target: &Path) -> io::Result<()> {
+    if target.exists() {
+        if fs::canonicalize(source)? == fs::canonicalize(target)? {
+            return Ok(());
+        }
+        if !starts_with(source, target)? {
+            fs::rename(target, target.with_extension(format!("{}.old", paths::now_ms())))?;
+        }
+    }
+    if let Some(dir) = target.parent() {
+        paths::make_dir(dir)?;
+    }
+    let part = target.with_extension("part");
+    fs::copy(source, &part)?;
+    fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
+    if fs::metadata(&part)?.len() != fs::metadata(source)?.len() {
+        let _ = fs::remove_file(&part);
+        return Err(io::Error::other("it is still changing"));
+    }
+    fs::rename(&part, target)
+}
+
+/// Does the first file begin with all of the second?
+fn starts_with(long: &Path, short: &Path) -> io::Result<bool> {
+    let (mut long, mut short) = (fs::File::open(long)?, fs::File::open(short)?);
+    if short.metadata()?.len() > long.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = short.read(&mut a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        long.read_exact(&mut b[..n])?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn pass_trust(from: &Path, to: &Path, folder: &str) -> Option<()> {
+    const TRUSTED: &str = "hasTrustDialogAccepted";
+    const STARTED: &str = "hasCompletedOnboarding";
+    let source: Value = paths::read_json(from)?;
+    let mut target: Value = paths::read_json(to)?;
+    let before = target.clone();
+    if source[STARTED] == true {
+        target[STARTED] = json!(true);
+    }
+    let folder = key(&tidy(folder));
+    let trusted = source["projects"].as_object().into_iter().flatten();
+    for (name, _) in trusted.filter(|(name, p)| p[TRUSTED] == true && key(&tidy(name)) == folder) {
+        target["projects"][name][TRUSTED] = json!(true);
+    }
+    // A running claude writes to it too.
+    if target != before && paths::read_json::<Value>(to).as_ref() == Some(&before) {
+        paths::write_atomic(to, serde_json::to_string_pretty(&target).ok()?).ok()?;
+    }
+    Some(())
+}
+
 // ---- Commands ----
 
 /// Changes `accounts` in the settings of sherd and leaves the rest of the file alone.
-fn change(work: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+pub fn change(work: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
     let path = paths::config_file();
     let mut config = match fs::read_to_string(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
@@ -330,7 +538,37 @@ pub fn main(args: &[String]) -> Result<i32, String> {
         ["use", name] | ["use", name, _] => choose(name, &here(args.get(2))?),
         ["login", name] => login(&find(name)?),
         ["remove", name] => remove(&find(name)?),
-        _ => Err("use: sherd account [add|use|pays|login|remove] <name>".into()),
+        ["limit"] => {
+            let now = limits::shown();
+            let pool: Vec<&str> =
+                now["accounts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            println!("At a usage limit: {} {}", now["do"].as_str().unwrap_or_default(), pool.join(" "));
+            println!("Change it with: sherd account limit leave, continue, or switch <account> <account>");
+            Ok(0)
+        }
+        ["limit", how, ..] => {
+            person()?;
+            println!("{}", limits::choose(how, &args[2..])?);
+            Ok(0)
+        }
+        ["move", to, ..] => {
+            person()?;
+            let to = known(to)?;
+            can_stand_in(&to)?;
+            println!(
+                "The conversation is copied to the account {to}, which can read all of it from then on."
+            );
+            Ok(bulk::send(&args[2..], wrapper::Command { account: Some(to), ..Default::default() }, false))
+        }
+        _ => Err("use: sherd account [add|use|pays|login|remove|move|limit] <name>".into()),
+    }
+}
+
+/// A session must not hand conversations to another account by itself.
+fn person() -> Result<(), String> {
+    match env::var_os("CLAUDECODE") {
+        Some(_) => Err("only a person can do this, in a terminal of their own".into()),
+        None => Ok(()),
     }
 }
 

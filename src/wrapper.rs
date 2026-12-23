@@ -4,10 +4,10 @@ use crate::{
     claude::{self, Program},
     flags::{self, Session},
     hook::TAB_VAR,
-    notify, paths,
+    limits, notify, paths,
     paths::now_ms,
     record::{self, Record, Status},
-    sys, terminal,
+    sys, tasks, terminal,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +31,8 @@ pub struct Command {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<String>,
+    /// The name of the account that goes on with the conversation.
+    pub account: Option<String>,
     pub message: Option<String>,
     /// Also when a background command or a scheduled wakeup would be lost.
     pub force: bool,
@@ -65,6 +67,7 @@ impl Command {
                 self.model = self.model.take().or(old.model);
                 self.effort = self.effort.take().or(old.effort);
                 self.mode = self.mode.take().or(old.mode);
+                self.account = self.account.take().or(old.account);
                 self.force |= old.force;
                 self.stop |= old.stop;
                 self.now |= old.now;
@@ -131,6 +134,14 @@ pub fn decide(r: &Record, c: &Command, input_idle: Option<u64>, quiet: u64, now:
     }
     if c.stop && r.status != Status::Waiting {
         return Decision::Now;
+    }
+    // It would only reach the limit again.
+    if c.message.is_some()
+        && c.account.is_none()
+        && !c.now
+        && r.limit.as_ref().is_some_and(|l| l.until * 1000 > now)
+    {
+        return Decision::Later;
     }
     let settled = match r.status {
         Status::Working | Status::Waiting => false,
@@ -390,7 +401,10 @@ pub fn resume(tab: &str, carry_on: bool) -> i32 {
         return 1;
     }
     // What was queued when the session was cut still counts. The deputy's answers do not: the user is back.
-    let queued = Command::pending(tab).unwrap_or_default();
+    let mut queued = Command::pending(tab).unwrap_or_default();
+    if let Some(problem) = queued.account.take().and_then(|to| accounts::carry(tab, &to).err()) {
+        eprintln!("sherd: it stays with its account: {problem}");
+    }
     let record = record::update(tab, |r| {
         r.model = queued.model.clone().or(r.model.take());
         r.effort = queued.effort.clone().or(r.effort.take());
@@ -409,13 +423,21 @@ fn spawn(
     status: Status,
 ) -> std::io::Result<(Child, sys::Tree)> {
     let mut command = claude.command(args);
-    let config_dir = record::load(tab).and_then(|r| r.config_dir);
-    accounts::apply(&mut command, config_dir.as_deref());
+    let record = record::load(tab).unwrap_or_default();
+    accounts::apply(&mut command, record.config_dir.as_deref());
+    if accounts::was_moved(&record.session_id) {
+        // Claude Code would ask whether this account may read the conversation. The user has said so.
+        command.env("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1");
+    }
     let child = command.env(TAB_VAR, tab).spawn()?;
     let tree = sys::Tree::new(&child);
     record::update(tab, |r| {
         r.claude_pid = child.id();
-        r.error = None;
+        // Without a message it still has the limit to wait for.
+        if status != Status::Idle || r.limit.is_none() {
+            r.error = None;
+            r.limit = None;
+        }
         r.set_status(status);
         true
     });
@@ -474,6 +496,16 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
                 watch.see(&record);
             }
         }
+        if ticks % 10 == 0 {
+            if let Some(record) = record::load(tab) {
+                let idle = sys::input_idle_secs();
+                if record.limit.is_none() {
+                    tasks::next_step(&record, idle, now_ms());
+                } else if let Some(next) = limits::next_step(&record, idle, now_ms()) {
+                    let _ = next.send(tab);
+                }
+            }
+        }
         if let Some(command) = Command::pending(tab) {
             let Some(mut record) = record::load(tab) else {
                 Command::discard(tab);
@@ -495,11 +527,35 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
                         record::remove(tab);
                         return 0;
                     }
+                    let mut command = command;
+                    if let Some(to) = command.account.take() {
+                        match accounts::carry(tab, &to) {
+                            // Whoever moves it after a limit wants it to go on.
+                            Ok(()) if record.limit.is_some() && command.message.is_none() => {
+                                command.message = Some(limits::GO_ON.into());
+                            }
+                            Ok(()) => {}
+                            Err(problem) => {
+                                limits::unreachable(&to, record.limit.as_ref());
+                                let what = format!("Stays with its account: {problem}");
+                                notify::show(&record.title(), &what);
+                                // Sent to the old account it would only reach the limit again.
+                                let message =
+                                    command.message.take_if(|m| record.limit.is_some() && m != limits::GO_ON);
+                                command.message = command.message.filter(|m| m != limits::GO_ON);
+                                if message.is_some() {
+                                    let _ = Command { message, ..Default::default() }.send(tab);
+                                }
+                            }
+                        }
+                    }
+                    let halted = command.stop && command.message.is_none() && record.limit.is_none();
                     let Some(record) = record::update(tab, |r| {
                         r.model = command.model.clone().or(r.model.take());
                         r.effort = command.effort.clone().or(r.effort.take());
                         r.permission_mode = command.mode.clone().or(r.permission_mode.take());
                         r.deputy_prompt = command.deputy_message.is_some();
+                        r.halted |= halted;
                         true
                     }) else {
                         eprintln!(

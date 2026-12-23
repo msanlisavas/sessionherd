@@ -3,7 +3,7 @@
 use crate::{
     accounts, claude, flags, keep, paths,
     record::{self, Record},
-    wrapper,
+    tasks, wrapper,
 };
 use serde_json::Value;
 use std::{
@@ -50,7 +50,6 @@ impl Closed {
             self.expiring += old.into_iter().filter(|(path, at)| self.cached(path, *at).is_some()).count();
         }
         files.retain(|(_, at)| at.elapsed().map_or(true, |age| age.as_secs() < DAYS * 86_400));
-        files.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
         let mut out = Vec::new();
         for (path, at) in files {
             if out.len() == limit {
@@ -65,9 +64,13 @@ impl Closed {
     }
 }
 
-/// The conversations of all accounts.
+/// The conversations of all accounts. One that went to another account is the newer of the two.
 pub fn files() -> Vec<(PathBuf, SystemTime)> {
-    accounts::dirs().iter().flat_map(|d| files_in(d)).collect()
+    let mut all: Vec<_> = accounts::dirs().iter().flat_map(|d| files_in(d)).collect();
+    all.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    let mut seen = HashSet::new();
+    all.retain(|(path, _)| seen.insert(path.file_name().map(ToOwned::to_owned)));
+    all
 }
 
 pub fn files_in(claude: &Path) -> Vec<(PathBuf, SystemTime)> {
@@ -199,10 +202,17 @@ pub fn describe(path: &Path) -> Option<Record> {
     read(path, at)
 }
 
+/// When a conversation began, as Claude Code wrote it down.
+pub fn first_time(path: &Path) -> Option<String> {
+    ends(path).ok()?.iter().find_map(|e| e["timestamp"].as_str().map(str::to_string))
+}
+
 /// Gives a closed conversation a tab of its own, so it can be opened like a cut one.
 pub fn adopt(mut r: Record) -> io::Result<Record> {
     r.tab = wrapper::new_uuid()[..8].to_string();
     r.updated = paths::now_ms();
+    // Its list waits until the person has written to it.
+    r.halted = tasks::take_up(&r.session_id, &r.tab);
     record::save(&r)?;
     Ok(r)
 }

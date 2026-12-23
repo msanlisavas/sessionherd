@@ -230,6 +230,46 @@ fn end(path: &Path, much: u64) -> (Option<Value>, Option<Used>) {
     (part.items.into_iter().rfind(shown), used)
 }
 
+/// The last thing that was said, by either side.
+pub fn last_turn(path: &Path) -> Option<Value> {
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    [GLANCE, 32 * GLANCE].iter().find_map(|much| {
+        let bytes = lines(&mut file, size.saturating_sub(*much), size).ok()?.1;
+        let entries = bytes.rsplit(|b| *b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok());
+        entries
+            .filter(|e| e["isSidechain"] != true && e["isMeta"] != true)
+            .find(|e| e["type"] == "assistant" || e["type"] == "user")
+    })
+}
+
+/// Where the session worked last: the folders of files that it changed, and those it was in.
+pub fn places(path: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = File::open(path).and_then(|mut file| {
+        let size = file.metadata()?.len();
+        Ok(lines(&mut file, size.saturating_sub(MOST), size)?.1)
+    }) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in bytes.rsplit(|b| *b == b'\n') {
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let tools = entry["message"]["content"].as_array().into_iter().flatten();
+        let changed = tools
+            .filter(|t| matches!(t["name"].as_str(), Some("Edit" | "Write" | "NotebookEdit")))
+            .filter_map(|t| t["input"]["file_path"].as_str().or(t["input"]["notebook_path"].as_str()))
+            .filter_map(|f| Path::new(f).parent());
+        for place in changed.chain(entry["cwd"].as_str().map(Path::new)) {
+            if !out.iter().any(|p| p == place) {
+                out.push(place.into());
+            }
+        }
+    }
+    out
+}
+
 /// The file of a conversation. `tab` is what the page knows a session by: a tab, or a conversation without one.
 pub fn file_of(tab: &str) -> Option<PathBuf> {
     let session = if flags::is_uuid(tab) {
@@ -246,6 +286,18 @@ pub fn file_of(tab: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_where_a_session_worked_last() {
+        let path = std::env::temp_dir().join(format!("sherd-places-{}.jsonl", std::process::id()));
+        let edit = |file: &str| json!({"cwd": "/all", "message": {"content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": file}}]}});
+        let text =
+            [edit("/all/one/a.rs"), json!({"cwd": "/all"}), edit("/all/two/src/b.rs")].map(|e| e.to_string());
+        std::fs::write(&path, text.join("\n")).unwrap();
+        let found = places(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(found, ["/all/two/src", "/all", "/all/one"].map(PathBuf::from));
+    }
     use std::{env, fs, process};
 
     #[test]
