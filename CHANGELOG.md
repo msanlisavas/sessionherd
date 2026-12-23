@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.3 - 2026-12-23
+
+- Rename sessions on the page: with the pencil in the list of chats and next to the name, in the menu of a session, or by writing `/rename new name`. Also as `sherd rename`. The session is not restarted
+
 ## 0.3.2 - 2026-12-23
 
 - The browser tab names the sessions that need you or are done. While you are somewhere else, the names move through the tab and its icon blinks

@@ -72,6 +72,7 @@ The first line is this session: model, context used, git, pull request, folder a
 | See what every session is doing | `sherd` or `sherd status` |
 | Do all of this with buttons, in the browser | `sherd ui` |
 | Let all sessions go on by themselves | `sherd mode auto` |
+| Rename a session | `sherd rename shop "Checkout redesign"` |
 | Have questions answered while you are away | `sherd away`, then `sherd back` |
 | See which sessions used your limit, and why | `sherd usage`, or `--week` |
 | Use another Claude account in some projects | `sherd account`, see [Accounts](#two-accounts) |

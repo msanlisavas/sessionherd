@@ -1379,3 +1379,63 @@ fn the_page_does_not_need_its_terminal() {
     assert!(out.status.success() && text.contains("open in your browser"), "{text}");
     assert!(!text.contains("http://"), "no terminal, so nobody who should see it: {text}");
 }
+
+#[test]
+fn sessions_are_renamed_without_a_restart() {
+    let mut w = World::new("rename");
+    let id = |n: u32| format!("0615f301-e61e-4ae1-aace-00000000001{n}");
+    conversation(&w, &id(1), &[json!({"customTitle": "Older"})]);
+    sleep(Duration::from_millis(50));
+    conversation(&w, &id(2), &[json!({"customTitle": "Newer"})]);
+    let names = |w: &World| w.sessions().iter().map(|s| s["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(names(&w), ["Newer", "Older"]);
+    let mut page = Page::new(&w);
+    page.enter();
+    let mut events = BufReader::new(page.connect("GET /events", &page.headers(), ""));
+    let mut first = String::new();
+    while !first.starts_with('{') {
+        first.clear();
+        assert!(events.read_line(&mut first).unwrap() > 0);
+    }
+    let (code, text) = w.sherd(&["rename", "older", "Shop", "\"two\""]);
+    assert_eq!((code, text.contains("Renamed to Shop \"two\"")), (0, true), "{text}");
+    assert_eq!(names(&w), ["Newer", "Shop \"two\""], "it keeps its place");
+    // The page had read the conversation before.
+    until("the page shows it", || {
+        let mut line = String::new();
+        events.read_line(&mut line).unwrap() > 0 && line.contains(r#"Shop \"two\""#)
+    });
+    assert_ne!(w.sherd(&["rename", "nobody", "x"]).0, 0);
+    let empty = page.ask("POST /do", json!({"do": "rename", "tab": id(1), "name": " \n "}));
+    assert!(empty["error"].is_string());
+
+    // An open one, whose claude goes on telling its old name.
+    let tab = records_after_start(&mut w, &id(2));
+    let session = w.sessions().into_iter().find(|s| s["state"] == "running").unwrap();
+    let pid = records(&w.root)[0]["claude_pid"].as_u64().unwrap();
+    let file = w.root.join("claude").join("sessions").join(format!("{pid}.json"));
+    let tells = |w: &World, name: &str| {
+        w.live(&session, pid, "idle", 0);
+        let mut live: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        live["name"] = name.into();
+        fs::write(&file, live.to_string()).unwrap();
+    };
+    let shown = |w: &World| {
+        let all = w.sessions();
+        all.iter().find(|s| s["state"] == "running").unwrap()["name"].clone()
+    };
+    tells(&w, "Newer");
+    page.run(json!({"do": "rename", "tab": tab, "name": "Second"}));
+    page.run(json!({"do": "rename", "tab": tab, "name": "Third"}));
+    sleep(Duration::from_secs(2));
+    assert_eq!(shown(&w), "Third");
+    assert_eq!(w.launches("a").len(), 1, "nothing restarts");
+    tells(&w, "From the terminal");
+    until("a later name counts", || shown(&w) == "From the terminal");
+}
+
+fn records_after_start(w: &mut World, id: &str) -> String {
+    w.start("a", &["run", "--resume", id]);
+    w.ready("a", 1);
+    records(&w.root)[0]["tab"].as_str().unwrap().to_string()
+}

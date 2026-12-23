@@ -203,7 +203,15 @@ document.addEventListener('visibilitychange', tell);
 
 const openChat = s => { set({ page: 'chats', session: keyOf(s), palette: false }); };
 
+const rename = s => set({ palette: false, dialog: {
+  title: 'Rename session', about: 'The name is also used in Claude Code. A terminal that is open shows it after the next restart.', button: 'Rename',
+  fields: [{ id: 'name', label: 'Name', value: s.name || '', hint: s.title }], run: f => run({ do: 'rename', tab: s.tab, name: f.name }),
+} });
+
 async function send(list, text, more = {}) {
+  // The same as in Claude Code, but nothing has to restart for it.
+  const name = list.length === 1 && text?.match(/^\/rename\s+(\S.*)$/s)?.[1];
+  if (name) return await run({ do: 'rename', tab: list[0].tab, name }) !== null;
   const [up, down] = [list.filter(live), list.filter(shut)];
   for (const s of list) {
     const all = sent.get(keyOf(s)) || [];
@@ -270,6 +278,7 @@ const ICONS = {
   key: ['M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z', 'M16.5 7.5h.01'],
   history: ['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8', 'M3 3v5h5', 'M12 7v5l4 2'],
   plus: ['M5 12h14', 'M12 5v14'],
+  pencil: ['M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z', 'm15 5 4 4'],
   search: ['m21 21-4.34-4.34', 'M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16'],
   up: ['m5 12 7-7 7 7', 'M12 19V5'],
   stop: ['M7 7h10v10H7z'],
@@ -547,6 +556,7 @@ function toggle(tab) {
 const Tick = ({ s }) => html`<input type="checkbox" class="size-4 shrink-0 accent-ink" checked=${ui.picked.has(s.tab)} aria-label=${`Select ${nameOf(s)}`} onClick=${e => e.stopPropagation()} onChange=${() => toggle(s.tab)} />`;
 
 const moreItems = s => [
+  { name: 'Rename', run: () => rename(s) },
   live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
   live(s) && !s.waiting && { name: 'Compact the conversation', about: 'Shorter, so that it uses less of your limit', run: () => send([s], '/compact') },
   shut(s) && { name: 'Reopen', run: () => reopen([s], false) },
@@ -748,7 +758,7 @@ function Chat({ s }) {
   return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)}>
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
       <button type="button" class="icon md:hidden" aria-label="All chats" onClick=${() => set({ session: null })}><${Icon} name="back" c="size-5" /></button>
-      <div class="min-w-0 flex-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1>
+      <div class="min-w-0 flex-1"><div class="flex items-center gap-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1><button type="button" class="icon -my-1 size-7!" title="Rename" aria-label="Rename" onClick=${() => rename(s)}><${Icon} name="pencil" c="size-3.5" /></button></div>
         <p class="flex items-center gap-1.5 truncate text-xs text-dim"><${Dot} s=${s} />${statusText(s)}, ${s.place}${s.account ? `, account ${s.account}` : ''}</p></div>
       ${used > 0 && html`<span class="hidden text-xs text-dim sm:block" title="How much Claude reads with every answer. /compact makes it shorter.">${amount(used)} tokens</span>`}
       ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${() => reopen([s], !!s.unfinished)}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}
@@ -782,9 +792,10 @@ function Chats() {
       <nav class="min-h-0 flex-1 overflow-y-auto px-2 pb-20" aria-label="Sessions">${GROUPS.map(([kind, name]) => {
         const list = state.sessions.filter(s => kindOf(s) === kind && matches(s));
         return list.length > 0 && html`<div key=${kind}><h2 class="px-3 pt-4 pb-1.5 text-xs font-medium text-dim">${name}</h2>${list.map(one => html`
-          <button type="button" key=${keyOf(one)} aria-current=${keyOf(one) === ui.session ? 'true' : null} class=${cx('flex w-full gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-soft', keyOf(one) === ui.session && 'bg-soft')} onClick=${() => openChat(one)}>
-            <span class="flex h-5 items-center"><${Dot} s=${one} /></span><span class="min-w-0 flex-1"><span class="flex gap-2"><span class="flex-1 truncate text-sm font-medium">${nameOf(one)}</span><span class="text-xs text-dim">${ago(one.at)}</span></span>
-            <span class="block truncate text-xs text-dim">${one.folder}${live(one) && glance(one) ? `: ${glance(one).split('\n').pop()}` : ''}</span></span></button>`)}</div>`;
+          <div class="group relative" key=${keyOf(one)}><button type="button" aria-current=${keyOf(one) === ui.session ? 'true' : null} class=${cx('flex w-full gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-soft', keyOf(one) === ui.session && 'bg-soft')} onClick=${() => openChat(one)}>
+            <span class="flex h-5 items-center"><${Dot} s=${one} /></span><span class="min-w-0 flex-1"><span class="flex gap-2"><span class="flex-1 truncate text-sm font-medium">${nameOf(one)}</span><span class="text-xs text-dim md:group-focus-within:opacity-0 md:group-hover:opacity-0">${ago(one.at)}</span></span>
+            <span class="block truncate text-xs text-dim">${one.folder}${live(one) && glance(one) ? `: ${glance(one).split('\n').pop()}` : ''}</span></span></button>
+          <button type="button" class="icon absolute top-1 right-1.5 hidden md:inline-flex md:opacity-0 md:group-focus-within:opacity-100 md:group-hover:opacity-100" title="Rename" aria-label=${`Rename ${nameOf(one)}`} onClick=${() => rename(one)}><${Icon} name="pencil" c="size-3.5" /></button></div>`)}</div>`;
       })}</nav></div>
     ${s ? html`<${Chat} key=${s.tab} s=${s} />` : html`<div class="hidden flex-1 items-center justify-center text-dim md:flex">Choose a session</div>`}
   </div>`;
@@ -820,7 +831,7 @@ function Dialog() {
       ${d.fields?.map(f => html`<label class="block space-y-1.5"><span class="text-sm font-medium">${f.label}</span>
         ${f.options ? html`<select name=${f.id} class="field">${f.options.map(([v, t]) => html`<option value=${v}>${t}</option>`)}</select>`
         : f.long ? html`<textarea name=${f.id} rows="10" class="field h-auto py-2 font-mono text-[.8rem]">${f.value}</textarea>`
-        : html`<input name=${f.id} type=${f.secret ? 'password' : 'text'} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}</label>`)}
+        : html`<input name=${f.id} value=${f.value} onFocus=${e => f.value && e.target.select()} type=${f.secret ? 'password' : 'text'} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}</label>`)}
       <div class="flex justify-end gap-2 pt-2">${d.button && html`<button type="button" class="btn" data-first=${d.danger ? '' : null} onClick=${end}>Cancel</button>`}
         <button class=${cx('btn btn-main', d.danger && 'border-bad! bg-bad! text-white!')} disabled=${busyNow}>${busyNow && d.wait || d.button || 'OK'}</button></div></form>`}
   </dialog>`;
