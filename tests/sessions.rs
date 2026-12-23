@@ -1562,7 +1562,9 @@ fn another_account_goes_on_with_the_conversation() {
         fs::create_dir_all(&dir).unwrap();
         fs::write(about, json!({"oauthAccount": {"emailAddress": "me@example.com"}}).to_string()).unwrap();
     }
-    let cwd = w.root.join("my work; ö").to_string_lossy().into_owned();
+    // As the session sees it: the temporary folder of a Mac is a link. The folder above is trusted.
+    let root = if cfg!(windows) { w.root.clone() } else { fs::canonicalize(&w.root).unwrap() };
+    let cwd = root.to_string_lossy().into_owned();
     let trusted = json!({"oauthAccount": {}, "projects": {cwd.clone(): {"hasTrustDialogAccepted": true}}});
     fs::write(home.join(".claude.json"), trusted.to_string()).unwrap();
     let config = json!({

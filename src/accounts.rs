@@ -477,9 +477,11 @@ fn pass_trust(from: &Path, to: &Path, folder: &str) -> Option<()> {
     if source[STARTED] == true {
         target[STARTED] = json!(true);
     }
-    let folder = key(&tidy(folder));
+    // A folder is trusted with the ones above it.
+    let folder = tidy(folder);
+    let above: Vec<String> = folder.ancestors().map(key).collect();
     let trusted = source["projects"].as_object().into_iter().flatten();
-    for (name, _) in trusted.filter(|(name, p)| p[TRUSTED] == true && key(&tidy(name)) == folder) {
+    for (name, _) in trusted.filter(|(name, p)| p[TRUSTED] == true && above.contains(&key(&tidy(name)))) {
         target["projects"][name][TRUSTED] = json!(true);
     }
     // A running claude writes to it too.
