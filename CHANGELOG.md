@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.2 - 2026-12-23
+
+- The browser tab names the sessions that need you or are done. While you are somewhere else, the names move through the tab and its icon blinks
+
 ## 0.3.1 - 2026-12-23
 
 - `sherd ui` no longer keeps its terminal busy: it goes on in the background and ends when you close the page

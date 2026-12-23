@@ -176,7 +176,7 @@ fn runs(pid: &str) -> bool {
     };
     let out = String::from_utf8_lossy(&out.unwrap().stdout).trim().to_string();
     if cfg!(windows) {
-        out.contains(pid)
+        out.contains(pid) && out.starts_with("fake-claude")
     } else {
         !out.is_empty() && !out.starts_with('Z')
     }

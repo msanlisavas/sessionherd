@@ -29,6 +29,7 @@ use std::{
 const HTML: &str = include_str!("web/index.html");
 const CSS: &str = include_str!("web/app.css");
 const SCRIPT: &str = include_str!("web/app.js");
+const TICK: &str = include_str!("web/tick.js");
 const PREACT: &str = include_str!("web/preact.js");
 
 /// Nothing from elsewhere, no text that turns into a script, and no other page around this one.
@@ -157,6 +158,7 @@ impl Server {
             ("GET", "/") => return reply(stream, "200 OK", "text/html", HTML),
             ("GET", "/app.css") => return reply(stream, "200 OK", "text/css", CSS),
             ("GET", "/app.js") => return reply(stream, "200 OK", "text/javascript", SCRIPT),
+            ("GET", "/tick.js") => return reply(stream, "200 OK", "text/javascript", TICK),
             ("GET", "/preact.js") => return reply(stream, "200 OK", "text/javascript", PREACT),
             ("POST", "/enter") => {
                 let given = String::from_utf8_lossy(&r.body).into_owned();

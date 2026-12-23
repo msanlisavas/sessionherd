@@ -111,6 +111,7 @@ async function listen() {
     await new Promise(done => setTimeout(done, 700));
   }
   over = ['sherd has ended', 'Your sessions keep running. To open this page again, type this in a terminal:'];
+  tell();
   draw();
 }
 
@@ -133,10 +134,72 @@ function arrived(now) {
     const same = tab && now.sessions.find(s => s.tab === tab);
     if (same) ui.session = keyOf(same);
   }
-  const needs = now.sessions.filter(s => s.group === 'needs').length;
-  document.title = needs ? `(${needs}) sherd` : 'sherd';
+  for (const s of now.sessions) {
+    const was = before?.sessions.find(b => keyOf(b) === keyOf(s));
+    if (busy(s) || s.group === 'needs' || !live(s)) finished.delete(keyOf(s));
+    else if (was && busy(was) && !looking()) finished.add(keyOf(s));
+  }
+  tell();
   draw();
 }
+
+// ---- The browser tab: what is going on, for when the page is not in front ----
+
+const looking = () => !document.hidden && document.hasFocus();
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+/** Done since the page was last looked at. */
+const finished = new Set();
+const COLORS = { need: '#dc2626', done: '#16a34a', busy: '#2563eb' };
+const icon = document.querySelector('link[rel=icon]');
+const plain = icon.getAttribute('href');
+const dot = color => plain.replace('%3C/svg%3E', `%3Ccircle cx='22' cy='22' r='10' fill='${encodeURIComponent(color)}'/%3E%3C/svg%3E`);
+const tab = { text: '', color: null, step: 0, ticker: null };
+
+/** What the tab says, whether it is worth moving for, and the colour of its dot. */
+function news() {
+  if (over) return [over[0]];
+  const all = state?.sessions || [];
+  const names = list => list.map(nameOf).join(', ');
+  const needs = all.filter(s => s.group === 'needs');
+  const done = all.filter(s => finished.has(keyOf(s)));
+  const parts = [needs.length && `${names(needs)} ${needs.length > 1 ? 'need' : 'needs'} you`, done.length && `${names(done)} ${done.length > 1 ? 'are' : 'is'} done`];
+  if (needs.length || done.length) return [parts.filter(Boolean).join('. '), needs.length ? 'need' : 'done', true];
+  const working = all.filter(busy);
+  return working.length ? [`${names(working)} working`, 'busy'] : ['sherd'];
+}
+
+function show(href) {
+  if (icon.getAttribute('href') !== href) icon.setAttribute('href', href);
+}
+
+function tick() {
+  // One letter at a time, around and around. Browsers cut off normal spaces at the start.
+  const letters = [...`${tab.text}   \u2022   `];
+  const at = Math.max(0, tab.step - 6) % letters.length;
+  document.title = [...letters.slice(at), ...letters.slice(0, at)].join('').replaceAll(' ', '\u00a0');
+  show(tab.step % 4 < 2 ? dot(COLORS[tab.color]) : plain);
+  tab.step++;
+}
+
+function tell() {
+  if (looking()) finished.clear();
+  const [text, color, moves] = news();
+  if (text !== tab.text) tab.step = 0;
+  Object.assign(tab, { text, color });
+  if (moves && !looking() && !calm.matches) {
+    if (tab.ticker) return;
+    tab.ticker = new Worker('tick.js');
+    tab.ticker.onmessage = tick;
+    return;
+  }
+  tab.ticker?.terminate();
+  tab.ticker = null;
+  tab.step = 0;
+  document.title = text;
+  show(color ? dot(COLORS[color]) : plain);
+}
+for (const what of ['focus', 'blur']) addEventListener(what, tell);
+document.addEventListener('visibilitychange', tell);
 
 const openChat = s => { set({ page: 'chats', session: keyOf(s), palette: false }); };
 
@@ -831,6 +894,7 @@ const updateNow = () => set({ dialog: { title: `Update to sherd ${state.update}?
   run: async () => {
     if (!await run({ do: 'update' }, true)) return false;
     over = ['sherd was updated', 'The new version opens in a page of its own, and you can close this one. If none opens, type this in a terminal:'];
+    tell();
     draw();
   } } });
 
