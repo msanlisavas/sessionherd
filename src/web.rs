@@ -187,9 +187,14 @@ impl Server {
                 Some(value) => reply_json(stream, "200 OK", value),
                 None => reply(stream, "404 Not Found", "text/plain", ""),
             },
+            ("POST", "/find-file") => {
+                let known = serde_json::from_slice(&r.body).ok();
+                reply_json(stream, "200 OK", json!({"path": known.and_then(|k| files::find(&k))}))
+            }
             ("POST", "/file") => {
-                let name = query.strip_prefix("name=").map(unescape).unwrap_or_default();
-                let value = match files::add(&name, &r.body) {
+                let (name, id) = query.split_once("&id=").unwrap_or((query, ""));
+                let name = name.strip_prefix("name=").map(unescape).unwrap_or_default();
+                let value = match files::add(&name, id, &r.body) {
                     Ok(path) => json!({"path": path}),
                     Err(e) => json!({"error": format!("{name} cannot be kept: {e}")}),
                 };

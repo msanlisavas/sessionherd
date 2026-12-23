@@ -391,6 +391,13 @@ function Box({ value, onInput, onSend, placeholder, label, focus, rows = 1, id, 
   const add = useFiles(value, onInput);
   const has = files ? filesIn(value) : [];
   const paste = e => {
+    // "Copy as path" in Windows.
+    const path = files && e.clipboardData.getData('text/plain').trim().match(/^"([A-Za-z]:\\[^"\n]*[^"\n\\])"$/)?.[1].replaceAll('\\', '/');
+    if (path) {
+      e.preventDefault();
+      if (!has.some(h => h.path === path)) onInput(withFiles(wordsOf(value), [...has, { path }]));
+      return;
+    }
     // Office gives its text as a picture too.
     if (!files || !e.clipboardData.files.length || e.clipboardData.types.includes('text/plain')) return;
     e.preventDefault();
@@ -406,8 +413,8 @@ function Box({ value, onInput, onSend, placeholder, label, focus, rows = 1, id, 
 
 // ---- Files ----
 
-/** A file that sherd keeps for Claude. It stands in the text as @"path", and is shown as its name. */
-const FILE = /[\n ]?@"([^"\n]*[\\/]files[\\/][0-9a-f]{16}[\\/]([^"\n\\/]+))"/g;
+/** A file for Claude stands in the text as @"whole path", and is shown as its name. */
+const FILE = /[\n ]?@"((?:[A-Za-z]:)?\/(?:[^"\n]*\/)?([^"\n/]+))"/g;
 const filesIn = text => [...(text || '').matchAll(FILE)].map(m => ({ path: m[1], name: m[2] }));
 const wordsOf = text => (text || '').replace(FILE, '');
 const withFiles = (words, files) => words + (files.length ? (words && '\n') + files.map(f => `@"${f.path}"`).join(' ') : '');
@@ -420,13 +427,24 @@ let adding = 0;
 /** Nothing is sent without a file that is still on its way. */
 const ready = () => !adding || (note('One moment, a file is still being added'), false);
 
-async function keepFile(file) {
-  if (file.size > MOST_BYTES) return note(`${file.name} is larger than 50 MB. Write where it is instead`, true);
-  let body;
-  try { body = await file.arrayBuffer(); } catch { return note(`${file.name} cannot be read. For a folder, write where it is`, true); }
+const hex = bytes => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, '0')).join('');
+
+/** The file itself if sherd finds it on this computer, or else a copy. */
+async function addFile(file) {
+  const post = async (path, body) => (await ask(path, { method: 'POST', body })).json();
   try {
-    const { path, error } = await (await ask(`/file?name=${encodeURIComponent(file.name)}`, { method: 'POST', body })).json();
-    if (error) return note(error, true);
+    let path;
+    // What was made a moment ago is a picture from the clipboard, and nowhere else.
+    if (Date.now() - file.lastModified > 1500) ({ path } = await post('/find-file', JSON.stringify({ name: file.name, size: file.size, at: file.lastModified })));
+    if (!path) {
+      if (file.size > MOST_BYTES) return note(`${file.name} was not found, and is too large for a copy. Write where it is instead`, true);
+      let body;
+      try { body = await file.arrayBuffer(); } catch { return note(`${file.name} cannot be read. For a folder, write where it is`, true); }
+      const id = hex(await crypto.subtle.digest('SHA-256', body)).slice(0, 16);
+      const answer = await post(`/file?name=${encodeURIComponent(file.name)}&id=${id}`, body);
+      if (answer.error) return note(answer.error, true);
+      ({ path } = answer);
+    }
     if (/^image\/(png|jpeg|gif|webp)$/.test(file.type)) pictures.set(path, URL.createObjectURL(file));
     return { path };
   } catch { note(`${file.name} could not be added`, true); }
@@ -439,9 +457,11 @@ function useFiles(value, onInput) {
   return async list => {
     adding++;
     try {
-      const added = (await Promise.all([...list].map(keepFile))).filter(Boolean);
+      const added = (await Promise.all([...list].map(addFile))).filter(Boolean);
       const { value, onInput } = now.current;
-      if (added.length) onInput(withFiles(wordsOf(value), [...filesIn(value), ...added]));
+      const had = filesIn(value);
+      const more = added.filter((f, n) => ![...had, ...added.slice(0, n)].some(h => h.path === f.path));
+      if (more.length) onInput(withFiles(wordsOf(value), [...had, ...more]));
     } finally { adding--; }
   };
 }
