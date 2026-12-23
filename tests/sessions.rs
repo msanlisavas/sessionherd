@@ -31,6 +31,9 @@ impl World {
         for d in ["home", "claude", "my work; ö"] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
+        // Tests do not ask GitHub.
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("state").join("config.json"), r#"{"check_updates": false}"#).unwrap();
         World { root, started: Vec::new() }
     }
 
@@ -884,6 +887,7 @@ fn a_project_has_its_own_account() {
     for folder in ["firm/shop", "own"] {
         fs::create_dir_all(w.root.join(folder)).unwrap();
     }
+    fs::remove_file(w.root.join("state").join("config.json")).unwrap();
     assert!(sherd(&w, "firm", &["account", "add", "work"]).1.contains("sherd install first"));
     assert!(!w.root.join("state").join("config.json").exists());
     assert_eq!(sherd(&w, "firm", &["install"]).0, 0);
@@ -1346,4 +1350,32 @@ fn the_page_steers_sessions() {
 
     page.run(json!({"do": "close", "tabs": [tab]}));
     until("the session to close", || w.sessions().iter().all(|s| s["state"] != "running"));
+}
+
+#[test]
+fn the_page_does_not_need_its_terminal() {
+    let w = World::new("page-apart");
+    let mut command = w.command("cli", &["ui", "--background", "--address"]);
+    command.env("SESSIONHERD_NO_BROWSER", "1").env("SESSIONHERD_UI_SECS", "1");
+    let mut server = command.stdout(Stdio::piped()).spawn().unwrap();
+    let lines: Vec<String> =
+        BufReader::new(server.stdout.take().unwrap()).lines().map_while(Result::ok).collect();
+    assert_eq!(lines.last().unwrap(), "ready", "it closes what it was started with: {lines:?}");
+    let url = lines.iter().find_map(|l| l.trim().strip_prefix("http://127.0.0.1:")).unwrap();
+    let (port, code) = url.split_once("/#").unwrap();
+    let mut page = Page { server, port: port.parse().unwrap(), token: String::new(), code: code.into() };
+    page.enter();
+    let open = page.connect("GET /events", &page.headers(), "");
+    sleep(Duration::from_millis(1500));
+    assert!(page.server.try_wait().unwrap().is_none(), "somebody has it open");
+    drop(open);
+    until("the end", || page.server.try_wait().unwrap().is_some());
+
+    // The command itself is done at once.
+    let mut command = w.command("cli", &["ui"]);
+    command.env("SESSIONHERD_NO_BROWSER", "1").env("SESSIONHERD_UI_SECS", "0");
+    let out = command.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("open in your browser"), "{text}");
+    assert!(!text.contains("http://"), "no terminal, so nobody who should see it: {text}");
 }

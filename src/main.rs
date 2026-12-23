@@ -25,6 +25,7 @@ mod statusline;
 mod sys;
 mod terminal;
 mod ui;
+mod update;
 mod usage;
 mod vault;
 mod view;
@@ -39,7 +40,7 @@ Usage: sherd [command]
 
   (nothing)                    Screen with all sessions, and keys for most of what is below
   ui                           The same as a page in your browser
-      --no-open                  only show the address
+      --no-open                  only show the address, and stay in this terminal
   status [--json]              The same as text
   restore [names]              Open cut sessions again, each in its own tab; with a name, closed ones too
       --all                      also those that were done
@@ -67,6 +68,7 @@ Usage: sherd [command]
 
   install [--at-login]         Set up hooks, the claude shell function, /sherd and the status line
       --statusline               also replace a status line of your own (uninstall brings it back)
+  update [--check]             Install the newest version
   uninstall                    Remove them
   doctor                       Check the setup
 
@@ -164,7 +166,15 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
             Ok(deputy::away(a.rest.first().map(String::as_str), model.as_deref()))
         }
         "back" => Ok(deputy::back()),
-        "ui" => Ok(web::run(!Args::parse(args, &["--no-open"])?.has("--no-open"))),
+        "ui" => {
+            let a = Args::parse(args, &["--no-open", "--background", "--address"])?;
+            Ok(match (a.has("--no-open"), a.has("--background")) {
+                (true, _) => web::run(web::Start::Here),
+                (_, true) => web::run(web::Start::Background { address: a.has("--address") }),
+                _ => web::open(),
+            })
+        }
+        "update" => Ok(update::run(Args::parse(args, &["--check"])?.has("--check"))),
         "usage" => Ok(usage::run(if Args::parse(args, &["--week"])?.has("--week") { 7 * 24 } else { 5 })),
         "keep" => {
             let a = Args::parse(args, &["--yes"])?;

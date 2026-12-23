@@ -7,7 +7,7 @@ use crate::{
     pages::{Pages, Tab, Then},
     record::{self, Record, Status},
     repos::{self, Repo},
-    terminal, view, web,
+    terminal, update, view, web,
     wrapper::Command,
 };
 use crossterm::{
@@ -208,6 +208,8 @@ pub struct App {
     pub not_set_up: bool,
     /// Conversations that Claude Code deletes within days.
     pub expiring: usize,
+    /// A newer version of sherd.
+    pub newer: Option<String>,
     pub pages: Pages,
     sign_in: String,
 }
@@ -227,6 +229,7 @@ impl App {
             closed: self.reader.list(closed::SHOWN),
         };
         self.expiring = self.reader.expiring;
+        self.newer = update::available();
         self.arrange(found);
     }
 
@@ -635,6 +638,7 @@ pub fn run() -> i32 {
     if !stdout().is_terminal() || !io::stdin().is_terminal() {
         return bulk::status(false);
     }
+    std::thread::spawn(update::check);
     let mut app = App::for_page();
     loop {
         let result = screen::enable_raw_mode()
@@ -659,7 +663,7 @@ pub fn run() -> i32 {
                 app.go(Tab::Accounts);
             }
             Ok(Exit::Browser) => {
-                web::run(true);
+                web::open();
                 continue;
             }
             Ok(Exit::Doctor) => drop(install::doctor()),

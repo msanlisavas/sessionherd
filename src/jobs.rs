@@ -8,7 +8,7 @@ use crate::{
     deputy, install, keep, keys, paths, record,
     record::Record,
     repos::{self, tidy, Repo},
-    terminal,
+    terminal, update,
     wrapper::Command,
 };
 use serde::Deserialize;
@@ -100,6 +100,8 @@ pub enum Job {
     Keep {
         days: u64,
     },
+    /// Installs the newest version of sherd.
+    Update,
     /// The deputy answers, or stops doing so.
     Away {
         on: bool,
@@ -288,6 +290,10 @@ impl Job {
                 Ok(format!("Deleted {name}"))
             }
             Job::Keep { days } => keep::choose(days),
+            Job::Update => match update::update()? {
+                Some(version) => Ok(format!("Updated to {version}")),
+                None => Err(format!("{} is the newest version already", update::HERE)),
+            },
             Job::Away { on: true, rules } => {
                 if let Some(rules) = given(rules) {
                     paths::write_atomic(&deputy::rules_file(), &(rules + "\n")).map_err(|e| e.to_string())?;

@@ -4,13 +4,13 @@
 use crate::{
     accounts, asks, bulk,
     chat::{self, Want},
-    deputy,
+    deputy, install,
     jobs::Job,
     keep, keys, paths,
     record::{Record, Status},
     repos, statusline, sys, terminal,
     ui::{App, Kind, Row},
-    usage, view,
+    update, usage, view,
     wrapper::Command,
 };
 use serde_json::{json, Value};
@@ -46,6 +46,8 @@ struct Shared {
     /// Pages that are open now.
     pages: usize,
     connections: usize,
+    /// Another version has taken over.
+    over: bool,
     /// When the last page was closed, or the start.
     alone: Option<Instant>,
     /// Works once: it is in the address the browser is started with, where others may see it.
@@ -180,7 +182,14 @@ impl Server {
                 None => reply(stream, "404 Not Found", "text/plain", ""),
             },
             ("POST", "/do") => {
+                let mut updated = false;
                 let result = match serde_json::from_slice::<Job>(&r.body) {
+                    Ok(Job::Update) => {
+                        let _one = self.working.lock().unwrap_or_else(PoisonError::into_inner);
+                        let result = Job::Update.run();
+                        updated = result.is_ok();
+                        result
+                    }
                     Ok(job) => {
                         let _one = self.working.lock().unwrap_or_else(PoisonError::into_inner);
                         job.run()
@@ -191,7 +200,19 @@ impl Server {
                     Ok(note) => json!({"note": note}),
                     Err(error) => json!({"error": error}),
                 };
-                reply_json(stream, "200 OK", value)
+                let result = reply_json(stream, "200 OK", value);
+                if updated {
+                    // The new version opens a page of its own.
+                    let _ = sys::spawn_apart(
+                        process::Command::new(install::installed())
+                            .arg("ui")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null()),
+                    );
+                    self.shared().over = true;
+                }
+                result
             }
             _ => reply(stream, "404 Not Found", "text/plain", ""),
         }
@@ -245,8 +266,10 @@ impl Server {
     /// Nobody has had the page open for a while. A reload takes a moment, and so does a browser that starts.
     fn done(&self) -> bool {
         let shared = self.shared();
-        let patience = if shared.code.is_some() { 300 } else { paths::secs("SESSIONHERD_UI_SECS", 12) };
-        shared.pages == 0 && shared.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(patience))
+        let patience = paths::secs("SESSIONHERD_UI_SECS", 12);
+        let patience = if shared.code.is_some() { patience * 25 } else { patience };
+        shared.over
+            || shared.pages == 0 && shared.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(patience))
     }
 }
 
@@ -332,7 +355,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": update::HERE, "update": update::available(),
     })
 }
 
@@ -383,6 +406,10 @@ fn data(what: &str) -> Option<Value> {
 }
 
 fn open_browser(url: &str) -> bool {
+    // Tests have nobody to look at it. Not in released programs.
+    if cfg!(debug_assertions) && env::var_os("SESSIONHERD_NO_BROWSER").is_some() {
+        return true;
+    }
     let (program, args): (&str, &[&str]) = if cfg!(windows) {
         ("rundll32", &["url.dll,FileProtocolHandler"])
     } else if cfg!(target_os = "macos") {
@@ -395,11 +422,49 @@ fn open_browser(url: &str) -> bool {
     command.spawn().is_ok()
 }
 
+/// The last line that the server in the background says.
+const READY: &str = "ready";
+
+/// Opens the page. The server goes on without this terminal and ends when the page was closed.
+pub fn open() -> i32 {
+    let show = io::stdout().is_terminal();
+    let start = || {
+        let mut command = process::Command::new(env::current_exe()?);
+        command.args(["ui", "--background"]).args(show.then_some("--address"));
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        sys::spawn_apart(&mut command)
+    };
+    let mut server = match start() {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("sherd: {e}");
+            return 1;
+        }
+    };
+    for line in server.stdout.take().into_iter().flat_map(|out| BufReader::new(out).lines()).flatten() {
+        if line == READY {
+            return 0;
+        }
+        println!("{line}");
+    }
+    1
+}
+
+pub enum Start {
+    /// In this terminal, and somebody else opens the page.
+    Here,
+    Background {
+        address: bool,
+    },
+}
+
 /// Returns when the page was closed.
-pub fn run(open: bool) -> i32 {
+pub fn run(how: Start) -> i32 {
+    let open = matches!(how, Start::Background { .. });
     // The page can do what only a person may do, such as deleting keys.
     let person = env::var_os("CLAUDECODE").is_none() || cfg!(debug_assertions);
-    if !open && !person {
+    let address = !matches!(how, Start::Background { address: false });
+    if address && !person {
         eprintln!("sherd: only a person can use --no-open, in a terminal of their own");
         return 2;
     }
@@ -421,25 +486,34 @@ pub fn run(open: bool) -> i32 {
     let (listener, server, url) = match start() {
         Ok(all) => all,
         Err(e) => {
-            eprintln!("sherd: {e}");
+            // Also read by the one who started it in the background.
+            println!("sherd: {e}");
             return 1;
         }
     };
     // It lives as long as the threads, which end with the program or stay without anyone to serve.
     let server: &'static Server = Box::leak(Box::new(server));
     if open && !open_browser(&url) {
-        eprintln!("sherd: no browser could be started. Open the address below yourself.");
+        println!("sherd: no browser could be started. Open the address below yourself.");
+    } else if open {
+        println!("sherd is open in your browser. You can close this terminal. sherd ends with the page.");
     }
-    if open {
-        println!("sherd is open in your browser. Close the page or press Ctrl+C here to end it.");
-    }
-    if !open || person && io::stdout().is_terminal() {
+    if address {
         println!("If no page opens, use this address. It works once:\n\n  {url}\n");
     }
     if terminal::detect() == terminal::Terminal::None {
         println!("Sessions cannot be opened from the page here: no terminal that sherd knows was found.");
     }
+    if open {
+        println!("{READY}");
+        let _ = io::stdout().flush();
+        sys::silence();
+    }
     thread::spawn(move || server.watch());
+    thread::spawn(|| loop {
+        update::check();
+        sleep(Duration::from_secs(1800));
+    });
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut shared = server.shared();

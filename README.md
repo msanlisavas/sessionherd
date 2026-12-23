@@ -21,7 +21,7 @@ One small binary (`sherd`, about 1 MB). No background service, no telemetry, no 
 
 ![Cards for five sessions. One asks whether it may run a command and has buttons to allow or deny it, one asks a question with two answers to choose from, the others can be replied to. Below each are its permission mode, model and effort.](docs/ui.png)
 
-There is no app to install and nothing stays in the background. The page is part of the same small program, needs no internet connection, and `sherd` ends it when you close the page. Your sessions stay in their terminal tabs.
+There is no app to install. The page is part of the same small program, needs no internet connection, and does not need the terminal it was started from. When you close the page, `sherd` ends too. Your sessions stay in their terminal tabs.
 
 ## One word to remember
 
@@ -109,7 +109,7 @@ Open a new terminal and use `claude` as you always do. Sessions that are open ri
 
 Add `--at-login` to see interrupted sessions when you log in. `sherd doctor` checks the setup.
 
-To update, install the new version the same way and run `sherd install` again. `sherd uninstall` removes the hooks, the status line, the shell function, the skill and the login entry; delete `~/.sessionherd` afterwards to remove the program and its records too.
+To update, type `sherd update`, or press **Update** in `sherd ui` when it says that there is a new version. Your sessions keep running. An installation from source is updated the same way it was installed. `sherd uninstall` removes the hooks, the status line, the shell function, the skill and the login entry; delete `~/.sessionherd` afterwards to remove the program and its records too.
 
 ## Changing many sessions at once
 
@@ -266,7 +266,7 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 | `SESSIONHERD_CLAUDE` | Path of the claude program |
 | `SESSIONHERD_QUIET_SECS` | How long to wait for a quiet keyboard. Default 120 |
 
-`~/.sessionherd/config.json` turns things off: `{"notify": false, "offer_restore": false}` stops notifications and the question about interrupted sessions when you start `claude`. `"warn_same_files": false` stops the warning about files that two sessions change.
+`~/.sessionherd/config.json` turns things off: `{"notify": false, "offer_restore": false}` stops notifications and the question about interrupted sessions when you start `claude`. `"warn_same_files": false` stops the warning about files that two sessions change. `"check_updates": false` stops the daily look for a new version.
 
 Repositories are found by themselves: every folder you used Claude Code in, and the git repositories next to it. Whole drives, your home folder and Downloads are not searched, nor Documents and Desktop on macOS. More in the same file:
 
