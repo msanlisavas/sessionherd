@@ -1,10 +1,11 @@
 # sessionherd
 
-**A session manager for Claude Code.** Run many sessions at once without visiting every tab: bring them all back after a reboot, see which ones need you, change the model everywhere with one command, and let a deputy answer while you are away.
+**A session manager for Claude Code.** Run many sessions at once without visiting every tab: bring them all back after a reboot, see which ones need you, change the model everywhere at once, and let a deputy answer while you are away.
 
-One small binary (`sherd`, about 1 MB). No background service, no telemetry, no account. Windows, Linux and macOS.
+Use it in the terminal or as a page in your browser. One small program, `sherd`: a download of less than 1 MB, no background service, no telemetry, no account. Windows, Linux and macOS.
 
 [![CI](https://github.com/msanlisavas/sessionherd/actions/workflows/ci.yml/badge.svg)](https://github.com/msanlisavas/sessionherd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/msanlisavas/sessionherd)](https://github.com/msanlisavas/sessionherd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ![After a power cut, sherd lists the interrupted sessions and reopens them with one key. One of them asks a question and is answered from the list. Then all sessions change to another model at once, and a repo is found by typing.](docs/demo.gif)
@@ -16,12 +17,14 @@ One small binary (`sherd`, about 1 MB). No background service, no telemetry, no 
 - **See everything at once**: who needs you, who is working and on what, what was interrupted
 - **Chat with any session**: read the whole conversation, send messages, interrupt it, or write to a closed one to reopen it
 - **Answer without looking for the tab**: allow or deny a command, choose an answer, approve a plan. The same prompt stays open in the terminal, and the first answer counts
-- **Change the permission mode, model and effort** of one session or many, auto mode included
+- **See and change the permission mode, model and effort** of one session or many, auto mode included
+- **Rename a session** with the pencil next to its name
+- **Do something else meanwhile**: the browser tab names the sessions that need you or are done, and blinks
 - **`Ctrl+K`** goes to any session and does most of this from the keyboard
 
 ![Cards for five sessions. One asks whether it may run a command and has buttons to allow or deny it, one asks a question with two answers to choose from, the others can be replied to. Below each are its permission mode, model and effort.](docs/ui.png)
 
-There is no app to install. The page is part of the same small program, needs no internet connection, and does not need the terminal it was started from. When you close the page, `sherd` ends too. Your sessions stay in their terminal tabs.
+There is no app to install. The page is part of the same small program, needs no internet connection, and goes on when you close the terminal it was started from. It ends when you close the page. Your sessions stay in their terminal tabs.
 
 ## One word to remember
 
@@ -77,6 +80,7 @@ The first line is this session: model, context used, git, pull request, folder a
 | See which sessions used your limit, and why | `sherd usage`, or `--week` |
 | Use another Claude account in some projects | `sherd account`, see [Accounts](#two-accounts) |
 | Keep conversations longer than 30 days | `sherd keep 365` |
+| Install the newest version | `sherd update` |
 | Let commands use a key that Claude does not see | `sherd key`, see [Keys](#keys) |
 
 Most of this is also in `sherd` itself, without typing commands.
@@ -110,7 +114,7 @@ Open a new terminal and use `claude` as you always do. Sessions that are open ri
 
 Add `--at-login` to see interrupted sessions when you log in. `sherd doctor` checks the setup.
 
-To update, type `sherd update`, or press **Update** in `sherd ui` when it says that there is a new version. Your sessions keep running. An installation from source is updated the same way it was installed. `sherd uninstall` removes the hooks, the status line, the shell function, the skill and the login entry; delete `~/.sessionherd` afterwards to remove the program and its records too.
+To update, type `sherd update`, or press **Update** in `sherd ui` when it says that there is a new version. Your sessions keep running. An installation from source is updated the same way it was installed. `sherd uninstall` removes the hooks, the status line, the shell function, the skills and the login entry; delete `~/.sessionherd` afterwards to remove the program and its records too.
 
 ## Changing many sessions at once
 
@@ -255,7 +259,6 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 - Live status comes partly from files Claude Code does not document. If they change, status gets less precise and `sherd doctor` says so.
 - Sessions in IDEs, `claude -p` and background sessions are not managed.
 - Claude Code deletes conversations 30 days after they were last used, unless you change that. `sherd` warns you three days before, and `sherd keep 365` sets `cleanupPeriodDays` in your Claude Code settings.
-
 - `sherd ui` works on the computer where the sessions run. It cannot be opened from another one.
 
 ## Settings

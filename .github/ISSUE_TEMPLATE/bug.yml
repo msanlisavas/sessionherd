@@ -26,6 +26,6 @@ body:
     id: versions
     attributes:
       label: Claude Code version, system and terminal
-      placeholder: 2.1.354, Windows 11, Windows Terminal
+      placeholder: 2.1.357, Windows 11, Windows Terminal
     validations:
       required: true

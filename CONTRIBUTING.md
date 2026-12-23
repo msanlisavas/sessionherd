@@ -52,7 +52,7 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/sys.rs` | Process identity, tree kill, terminal modes, user idle time |
 | `src/wrapper.rs` | `run` and `resume`: child process, command files, relaunch, notifications |
 | `src/hook.rs` | Hook events to record updates; holds questions in away mode |
-| `src/bulk.rs` | `model`, `effort`, `restart`, `send`, `apply` |
+| `src/bulk.rs` | `model`, `effort`, `mode`, `restart`, `send`, `apply` |
 | `src/terminal.rs` | Opening tabs per terminal program |
 | `src/ui.rs` | Interactive screen: rows, keys and actions |
 | `src/view.rs` | What the screen looks like |
@@ -76,7 +76,7 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/usage.rs` | Which sessions used the limit |
 | `src/keep.rs` | How long conversations are kept |
 | `src/edits.rs` | Two sessions that change the same file |
-| `src/statusline.rs` | The two lines under the prompt |
+| `src/statusline.rs` | The two lines under the prompt, and the limits, model and effort that Claude Code reports there |
 | `src/notify.rs` | Desktop notifications |
 
 ## The page
