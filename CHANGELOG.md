@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- `sherd key`: commands use API keys, `.env` values and SSH passphrases that Claude asks for by name and does not see
+- `sherd usage`: which sessions used the limit, and why
+- `sherd keep`: how long Claude Code keeps conversations, with a warning in the list before it deletes some
+- `sherd account`: another Claude account for the projects in some folders, each paying with its subscription, `ANTHROPIC_API_KEY` or a saved key of its own
+- A warning when two open sessions change the same file
+
+Run `sherd install` after updating, so that Claude Code reports edits.
+
 ## 0.1.0 - 2026-12-22
 
 First version.

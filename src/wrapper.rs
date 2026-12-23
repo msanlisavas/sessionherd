@@ -1,6 +1,6 @@
 //! `sherd run` and `sherd resume`: claude as a child in the same terminal, relaunched there on request.
 use crate::{
-    bulk,
+    accounts, bulk,
     claude::{self, Program},
     flags::{self, Session},
     hook::TAB_VAR,
@@ -211,6 +211,8 @@ fn claim(r: &mut Record) {
 /// Runs claude and nothing else.
 fn pass_through(claude: &Program, args: &[String]) -> i32 {
     let mut command = claude.command(args);
+    let here = env::current_dir().unwrap_or_default();
+    accounts::apply(&mut command, Some(&accounts::for_folder(&here.to_string_lossy())));
     command.env_remove(TAB_VAR);
     #[cfg(unix)]
     {
@@ -307,10 +309,12 @@ pub fn run(args: &[String]) -> i32 {
         Session::Unknown => String::new(),
     };
     first.extend(args.iter().cloned());
+    let cwd = env::current_dir().unwrap_or_default().to_string_lossy().into_owned();
     let record = Record {
         tab: new_uuid()[..8].to_string(),
         session_id,
-        cwd: env::current_dir().unwrap_or_default().to_string_lossy().into_owned(),
+        config_dir: Some(accounts::for_folder(&cwd)),
+        cwd,
         name: parsed.name.unwrap_or_default(),
         args: parsed.replay,
         model: parsed.model,
@@ -394,7 +398,10 @@ fn spawn(
     args: &[String],
     status: Status,
 ) -> std::io::Result<(Child, sys::Tree)> {
-    let child = claude.command(args).env(TAB_VAR, tab).spawn()?;
+    let mut command = claude.command(args);
+    let config_dir = record::load(tab).and_then(|r| r.config_dir);
+    accounts::apply(&mut command, config_dir.as_deref());
+    let child = command.env(TAB_VAR, tab).spawn()?;
     let tree = sys::Tree::new(&child);
     record::update(tab, |r| {
         r.claude_pid = child.id();

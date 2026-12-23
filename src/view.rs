@@ -1,10 +1,10 @@
 //! What the screen of `ui.rs` looks like. Every page says in words what it shows and what Enter does.
 use crate::{
-    bulk, claude, paths,
+    bulk, claude, keep, paths,
     paths::{clean, short},
     record::{Record, Status},
     repos,
-    ui::{key_of, Action, App, Kind, Mode, Row, ACTIONS},
+    ui::{key_of, Action, App, Kind, Mode, Row, ACTIONS, HELP_ROWS},
     wrapper::Command,
 };
 use crossterm::{
@@ -153,7 +153,7 @@ fn session(app: &App, r: &Record, color: Color, state: &str, time: &str, width: 
     let rest = width.saturating_sub(taken);
     let title = if state.is_empty() { rest } else { (rest * 2 / 5).min(36) };
     line.part(Color::Reset, true, cell(&r.folder(), name) + "  ")
-        .plain(cell(&r.title(), title) + "  ")
+        .plain(cell(&bulk::titled(r), title) + "  ")
         .part(color, false, cell(state, rest - title))
         .dim(format!(" {time:>AGE$}"))
 }
@@ -288,6 +288,14 @@ fn list(app: &App, width: usize) -> Page {
             Row::Closed(r) => session(app, r, Color::Reset, "", &ago(r.status_at, " ago"), width),
         };
         page.choice(here, line);
+    }
+    if app.expiring > 0 {
+        let what = many(app.expiring, "old conversation");
+        page.body.push(Line::default());
+        page.body.push(Line::default().dim(format!(
+            "   Claude Code deletes {what} within {} days. To keep them: ?, Old conversations",
+            keep::SOON
+        )));
     }
     if !known {
         page.body.push(Line::default());
@@ -447,10 +455,15 @@ fn help(app: &App, at: usize, width: usize) -> Page {
         true => ("I am back", "ends away mode and shows what was answered"),
         false => ("Go away", "a Claude session answers the others while you are gone"),
     };
-    for (i, (name, hint)) in
-        [away, ("Check the setup", "finds out what is wrong if something does not work")].iter().enumerate()
-    {
-        page.choice(i == at, Line::new(format!("{name:<18}")).dim(*hint));
+    let rows: [(&str, &str); HELP_ROWS] = [
+        away,
+        ("What used my limit", "which sessions, and why"),
+        ("Old conversations", "how long Claude Code keeps them, and which go soon"),
+        ("My keys", "saved API keys and passwords, and which projects may use them"),
+        ("Check the setup", "finds out what is wrong if something does not work"),
+    ];
+    for (i, (name, hint)) in rows.iter().enumerate() {
+        page.choice(i == at, Line::new(format!("{name:<20}")).dim(*hint));
     }
     page.body.push(Line::default());
     page.body.push(Line::default().part(Color::Reset, true, " SHORTCUTS IN THE LIST"));
@@ -586,6 +599,21 @@ mod tests {
                 assert_eq!(all.iter().filter(|l| l.here).count(), 1, "{width}x{height}, row {cursor}");
                 assert!(all[height - 2].text().starts_with(" Enter: "));
             }
+        }
+    }
+
+    #[test]
+    fn help_offers_everything_in_one_place() {
+        let mut app = example();
+        app.expiring = 2;
+        assert!(text(&app, 100, 50).contains("deletes 2 old conversations within 3 days"));
+        for at in 0..HELP_ROWS {
+            app.mode = Mode::Help(at);
+            assert_eq!(lines(&app, 80, 40).iter().filter(|l| l.here).count(), 1);
+        }
+        let all = text(&app, 80, 40);
+        for wanted in ["Go away", "What used my limit", "Old conversations", "My keys", "Check the setup"] {
+            assert!(all.contains(wanted), "{wanted} is missing in\n{all}");
         }
     }
 

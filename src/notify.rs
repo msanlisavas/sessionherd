@@ -22,7 +22,7 @@ impl Watch {
             return;
         };
         if let Some(text) = message(status, since, r) {
-            if !r.deputy && !deputy::active() {
+            if !r.deputy && !deputy::covers(r) {
                 show(&format!("{} · {}", r.folder(), r.title()), &text);
             }
         }

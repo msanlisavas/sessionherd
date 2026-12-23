@@ -42,6 +42,8 @@ fn main() {
     }
     let dir = PathBuf::from(env::var("FAKE_DIR").unwrap());
     log(&dir, &format!("args {}", json!(args)));
+    log(&dir, &format!("key {}", env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "none".into())));
+    log(&dir, &format!("config {}", env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| "default".into())));
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
     let resumed = after("--resume");
     let id = resumed.clone().or_else(|| after("--session-id")).expect("a session id");
@@ -85,6 +87,12 @@ fn main() {
                 &id,
                 "PreToolUse",
                 json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": text}]}}),
+            ),
+            "edit" => hook(
+                &dir,
+                &id,
+                "PostToolUse",
+                json!({"tool_name": "Edit", "tool_input": {"file_path": text}}),
             ),
             "exit" => {
                 hook(&dir, &id, "SessionEnd", json!({"reason": "prompt_input_exit"}));

@@ -1,7 +1,7 @@
 //! What sessionherd reads from Claude Code itself. None of these files are a documented interface,
 //! so everything here returns "don't know" rather than failing.
 use crate::{
-    paths,
+    accounts, paths,
     record::{Record, Status},
 };
 use serde::Deserialize;
@@ -47,13 +47,15 @@ impl Live {
 }
 
 pub fn live(pid: u32) -> Option<Live> {
-    paths::read_json(&paths::claude().join("sessions").join(format!("{pid}.json")))
+    let file = format!("{pid}.json");
+    accounts::dirs().iter().find_map(|d| paths::read_json(&d.join("sessions").join(&file)))
 }
 
 /// Every interactive session whose process still runs.
 pub fn all_live() -> Vec<Live> {
-    fs::read_dir(paths::claude().join("sessions"))
-        .into_iter()
+    accounts::dirs()
+        .iter()
+        .filter_map(|d| fs::read_dir(d.join("sessions")).ok())
         .flatten()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
@@ -89,8 +91,9 @@ pub fn has_conversation(r: &Record) -> bool {
     }
     let file = format!("{}.jsonl", r.session_id);
     r.prompted
-        || fs::read_dir(paths::claude().join("projects"))
-            .into_iter()
+        || accounts::dirs()
+            .iter()
+            .filter_map(|d| fs::read_dir(d.join("projects")).ok())
             .flatten()
             .flatten()
             .any(|d| d.path().join(&file).is_file())

@@ -1,0 +1,552 @@
+//! Several Claude accounts side by side. Claude Code keeps an account, its settings and its conversations
+//! in one folder, chosen with `CLAUDE_CONFIG_DIR`. sherd picks the folder that belongs to the project.
+use crate::{
+    claude, hook, install, keys, paths,
+    record::Record,
+    repos::{key, tidy},
+};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const VAR: &str = "CLAUDE_CONFIG_DIR";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub name: String,
+    pub dir: PathBuf,
+    /// Everything in these folders uses it.
+    pub projects: Vec<PathBuf>,
+    pub pays: Option<Pays>,
+}
+
+/// Where the setting of the default account is. It has no entry of its own.
+const DEFAULT_PAYS: &str = "default_account_pays";
+const DEFAULT_KEY: &str = "default_account_key";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pays {
+    Subscription,
+    ApiKey,
+}
+
+impl Pays {
+    fn from(value: &Value) -> Option<Pays> {
+        match value.as_str()? {
+            "subscription" => Some(Pays::Subscription),
+            "api-key" => Some(Pays::ApiKey),
+            _ => None,
+        }
+    }
+
+    fn text(pays: Option<Pays>) -> &'static str {
+        match pays {
+            Some(Pays::Subscription) => ", pays with its subscription",
+            Some(Pays::ApiKey) => ", pays with the API key",
+            None => "",
+        }
+    }
+}
+
+fn read(config: &Value) -> Vec<Account> {
+    let list = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(tidy).collect();
+    config["accounts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, a)| {
+            let dir = tidy(a["dir"].as_str().filter(|d| !d.is_empty())?);
+            Some(Account {
+                name: name.clone(),
+                dir,
+                projects: list(&a["projects"]),
+                pays: Pays::from(&a["pays"]),
+            })
+        })
+        .collect()
+}
+
+pub fn all() -> Vec<Account> {
+    read(&paths::config())
+}
+
+fn default_dir() -> PathBuf {
+    paths::user_home().join(".claude")
+}
+
+/// Is this the folder that a variable or a record names? It may be written in another way there.
+fn is(dir: &Path, named: &str) -> bool {
+    key(dir) == key(&tidy(named))
+}
+
+/// Every folder with conversations: the one in use first, then the default one and those of the accounts.
+pub fn dirs() -> Vec<PathBuf> {
+    let mut out = vec![paths::claude()];
+    for dir in [default_dir()].into_iter().chain(all().into_iter().map(|a| a.dir)) {
+        if !out.iter().any(|d| key(d) == key(&dir)) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+fn of_folder<'a>(accounts: &'a [Account], folder: &Path) -> Option<&'a Account> {
+    let folder = PathBuf::from(key(folder));
+    let depth = |a: &Account| {
+        let around = a.projects.iter().filter(|p| folder.starts_with(key(p)));
+        around.map(|p| p.components().count()).max()
+    };
+    accounts.iter().filter_map(|a| Some((depth(a)?, a))).max_by_key(|(depth, _)| *depth).map(|(_, a)| a)
+}
+
+/// The value for `Record::config_dir` of a session that starts in this folder. Empty means the default.
+pub fn for_folder(folder: &str) -> String {
+    let accounts = all();
+    if let Ok(chosen) = env::var(VAR) {
+        // A session of an account passes its variable on to everything it starts, also in other projects.
+        let passed_on = env::var_os(hook::TAB_VAR).is_some() && accounts.iter().any(|a| is(&a.dir, &chosen));
+        if !chosen.is_empty() && !passed_on {
+            return chosen;
+        }
+    }
+    of_folder(&accounts, Path::new(folder)).map_or(String::new(), |a| a.dir.to_string_lossy().into_owned())
+}
+
+/// The same for a conversation that exists already: it stays with its account.
+pub fn of_transcript(path: &Path) -> String {
+    let dirs = dirs();
+    match dirs.iter().find(|d| path.starts_with(d.join("projects"))) {
+        Some(dir) if key(dir) != key(&default_dir()) => dir.to_string_lossy().into_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Gives a program the account of a session. Records of older versions have none, and nothing is changed.
+pub fn apply(command: &mut Command, config_dir: Option<&str>) {
+    match config_dir {
+        None => {}
+        Some("") => drop(command.env_remove(VAR)),
+        Some(dir) => drop(command.env(VAR, dir)),
+    }
+    choose_credential(command, config_dir);
+}
+
+/// Do both sessions belong to one account? Records of older versions tell it by their conversation.
+pub fn same(a: &Record, b: &Record) -> bool {
+    let dir = |r: &Record| {
+        let known = r.config_dir.clone().unwrap_or_else(|| of_transcript(Path::new(&r.transcript)));
+        key(&if known.is_empty() { default_dir() } else { tidy(&known) })
+    };
+    dir(a) == dir(b)
+}
+
+/// Claude Code prefers these to the login of an account.
+const API_KEY: &str = "ANTHROPIC_API_KEY";
+const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", API_KEY, "CLAUDE_CODE_OAUTH_TOKEN"];
+/// Before the name of a credential that a session has, but that Claude Code itself must not use.
+const KEPT: &str = "SESSIONHERD_KEPT_";
+/// Set when the API key is the saved one of the account.
+const ACCOUNT_KEY: &str = "SESSIONHERD_ACCOUNT_KEY";
+
+fn variable(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn overriding() -> Option<&'static str> {
+    CREDENTIALS.into_iter().find(|name| variable(name).is_some())
+}
+
+/// Has the user said who pays? If not, a key in the environment may, without a word.
+fn pays(config: &Value, config_dir: &str) -> Option<Pays> {
+    if config_dir.is_empty() || is(&default_dir(), config_dir) {
+        return Pays::from(&config[DEFAULT_PAYS]);
+    }
+    read(config).into_iter().find(|a| is(&a.dir, config_dir))?.pays
+}
+
+/// The saved key that an account pays with, and the name under which that is allowed.
+fn saved_key(config: &Value, config_dir: &str) -> Option<(String, String)> {
+    let (account, key) = if config_dir.is_empty() || is(&default_dir(), config_dir) {
+        ("default".to_string(), &config[DEFAULT_KEY])
+    } else {
+        let name = read(config).into_iter().find(|a| is(&a.dir, config_dir))?.name;
+        let key = &config["accounts"][&name]["key"];
+        (name, key)
+    };
+    Some((key.as_str()?.to_string(), place(&account)))
+}
+
+/// Stands where a key has the folder of a project.
+fn place(account: &str) -> String {
+    format!("{}{account}", keys::ACCOUNT)
+}
+
+fn choose_credential(command: &mut Command, config_dir: Option<&str>) {
+    let current = variable(VAR).unwrap_or_default();
+    let dir = config_dir.unwrap_or(&current);
+    let config = paths::config();
+    let pays = pays(&config, dir);
+    let login = pays == Some(Pays::Subscription);
+    let saved = saved_key(&config, dir).filter(|_| pays == Some(Pays::ApiKey));
+    let from_account = variable(ACCOUNT_KEY).is_some();
+    command.env_remove(ACCOUNT_KEY);
+    for name in CREDENTIALS {
+        let kept = format!("{KEPT}{name}");
+        // The key of the account that this program runs in is for that account alone.
+        let own = variable(name).filter(|_| !(from_account && name == API_KEY));
+        // A session of a subscription may start one that pays with the key.
+        let Some(value) = own.or_else(|| variable(&kept)) else {
+            command.env_remove(name);
+            continue;
+        };
+        // On a computer without a browser this token is the login of the default account.
+        let is_login = dir.is_empty() && name == "CLAUDE_CODE_OAUTH_TOKEN";
+        if saved.is_some() || login && !is_login {
+            command.env_remove(name).env(kept, value);
+        } else {
+            command.env(name, value).env_remove(kept);
+        }
+    }
+    if let Some((name, place)) = saved {
+        match keys::for_account(&name, &place) {
+            Ok(value) => drop(command.env(API_KEY, value).env(ACCOUNT_KEY, "1")),
+            // Never pay with another key instead.
+            Err(e) => eprintln!("sherd: this account has no key now: {e}"),
+        }
+    }
+}
+
+/// Lets the commands of a session see the credentials that were kept from Claude Code. Only names are
+/// written: the file stays on the disk.
+pub fn hand_to_commands() {
+    let Some(file) = env::var_os("CLAUDE_ENV_FILE") else { return };
+    let before = fs::read_to_string(&file).unwrap_or_default();
+    // The key of the account is for Claude Code, not for what it runs.
+    let unset = format!("unset {API_KEY}\n");
+    let unset =
+        variable(ACCOUNT_KEY).map(|_| unset).filter(|_| variable(&format!("{KEPT}{API_KEY}")).is_none());
+    let lines: String = CREDENTIALS
+        .into_iter()
+        .filter(|name| variable(&format!("{KEPT}{name}")).is_some())
+        .map(|name| format!("export {name}=\"${KEPT}{name}\"\n"))
+        .chain(unset)
+        .filter(|line| !before.contains(line.as_str()))
+        .collect();
+    if !lines.is_empty() {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(file) {
+            let _ = file.write_all(lines.as_bytes());
+        }
+    }
+}
+
+/// Said where accounts are listed, as long as the user has not decided.
+fn warn() {
+    let config = paths::config();
+    let mut open: Vec<String> =
+        read(&config).into_iter().filter(|a| a.pays.is_none()).map(|a| a.name).collect();
+    if Pays::from(&config[DEFAULT_PAYS]).is_none() {
+        open.insert(0, "default".into());
+    }
+    if let (Some(name), Some(first)) = (overriding(), open.first()) {
+        println!(
+            "\n! {name} is set on this computer. Claude Code may use it instead of your subscription, and"
+        );
+        println!("  claude -p always does. Not decided yet for: {}. Choose one:", open.join(", "));
+        println!("    sherd account pays {first} subscription");
+        println!("    sherd account pays {first} api-key");
+    }
+}
+
+/// How the lists call it. Nothing for the default account.
+pub fn name_of(config_dir: Option<&str>) -> Option<String> {
+    let dir = config_dir.filter(|d| !d.is_empty())?;
+    all().into_iter().find(|a| is(&a.dir, dir)).map(|a| a.name)
+}
+
+/// The account of this program's own environment.
+pub fn current_name() -> Option<String> {
+    name_of(env::var(VAR).ok().as_deref())
+}
+
+pub fn title_of(dir: &Path) -> String {
+    match name_of(dir.to_str()) {
+        Some(name) => format!("account {name}"),
+        None if key(dir) == key(&default_dir()) => "default account".into(),
+        None => paths::with_tilde(&dir.to_string_lossy()),
+    }
+}
+
+// ---- Commands ----
+
+/// Changes `accounts` in the settings of sherd and leaves the rest of the file alone.
+fn change(work: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
+    let path = paths::config_file();
+    let mut config = match fs::read_to_string(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("{} was left alone, it is not valid JSON: {e}", path.display()))?,
+    };
+    if !config.is_object() || !(config["accounts"].is_null() || config["accounts"].is_object()) {
+        return Err(format!("{} was left alone, it has another form", path.display()));
+    }
+    work(&mut config)?;
+    let text = serde_json::to_string_pretty(&config).unwrap_or_default() + "\n";
+    paths::write_atomic(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn valid(name: &str) -> bool {
+    name != "default"
+        && (1..=30).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
+fn here(folder: Option<&String>) -> Result<PathBuf, String> {
+    let current = env::current_dir().map_err(|e| e.to_string())?;
+    let folder = folder.map_or(current.clone(), |f| current.join(tidy(f)));
+    match folder.is_dir() {
+        true => Ok(tidy(&folder.to_string_lossy())),
+        false => Err(format!("there is no folder {}", folder.display())),
+    }
+}
+
+pub fn main(args: &[String]) -> Result<i32, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["list"] => Ok(list()),
+        ["add", name] => add(name, Pays::Subscription),
+        ["add", name, "--api-key"] | ["add", "--api-key", name] => add(name, Pays::ApiKey),
+        ["pays", name, how] => set_pays(name, how, None),
+        ["pays", name, "api-key", key] => set_pays(name, "api-key", Some(key)),
+        ["use", name] | ["use", name, _] => choose(name, &here(args.get(2))?),
+        ["login", name] => login(&find(name)?),
+        ["remove", name] => remove(&find(name)?),
+        _ => Err("use: sherd account [add|use|pays|login|remove] <name>".into()),
+    }
+}
+
+fn find(name: &str) -> Result<Account, String> {
+    all().into_iter().find(|a| a.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
+        format!("there is no account {}. Add it with: sherd account add <name>", paths::clean(name))
+    })
+}
+
+fn list() -> i32 {
+    let accounts = all();
+    if accounts.is_empty() {
+        println!("All projects use one Claude account.");
+        println!("To use another one in some projects, for example for work:\n");
+        println!("  sherd account add work          sign in to it once");
+        println!("  sherd account use work          in the folder of a project, or of all work projects");
+        warn();
+        return 0;
+    }
+    let default = pays(&paths::config(), "");
+    let config = paths::config();
+    let key = |dir: &str| saved_key(&config, dir).map_or(String::new(), |(name, _)| format!(" {name}"));
+    println!("default  every folder that is not listed below{}{}", Pays::text(default), key(""));
+    for a in &accounts {
+        let dir = text(&a.dir);
+        println!("{}  {}{}{}", a.name, paths::with_tilde(&dir), Pays::text(a.pays), key(&dir));
+        for p in &a.projects {
+            println!("    {}", paths::with_tilde(&text(p)));
+        }
+        if a.projects.is_empty() {
+            println!("    no folder yet: sherd account use {}", a.name);
+        }
+    }
+    warn();
+    0
+}
+
+fn add(name: &str, pays: Pays) -> Result<i32, String> {
+    if !valid(name) {
+        return Err("use letters, digits, - and _ for the name of an account".into());
+    }
+    if find(name).is_ok() {
+        return Err(format!("there is an account {name} already"));
+    }
+    let dir = paths::user_home().join(format!(".claude-{name}"));
+    let known = dir.exists();
+    paths::make_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    install::connect(&dir)?;
+    change(|config| {
+        config["accounts"][name] = json!({"dir": text(&dir), "projects": [], "pays": pays_name(pays)});
+        Ok(())
+    })?;
+    println!(
+        "Added {name}. {} {}.",
+        if known { "It uses the existing folder" } else { "It is kept in" },
+        dir.display()
+    );
+    println!("Settings, skills and CLAUDE.md of your default account do not apply to it.\n");
+    let account = find(name)?;
+    let code = if pays == Pays::ApiKey {
+        println!(
+            "It pays with ANTHROPIC_API_KEY, or a key of its own: sherd account pays {name} api-key KEYNAME\nThe first session asks whether to use the key: answer Yes."
+        );
+        if variable("ANTHROPIC_API_KEY").is_none() {
+            println!("! ANTHROPIC_API_KEY is not set in this terminal.");
+        }
+        0
+    } else if io::stdin().is_terminal() && env::var_os("CLAUDECODE").is_none() {
+        login(&account)?
+    } else {
+        println!("Sign in, in a terminal of your own: sherd account login {name}");
+        0
+    };
+    println!("\nThen choose the projects that use it: sherd account use {name} <folder>");
+    Ok(code)
+}
+
+fn pays_name(pays: Pays) -> &'static str {
+    match pays {
+        Pays::Subscription => "subscription",
+        Pays::ApiKey => "api-key",
+    }
+}
+
+fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
+    let pays = Pays::from(&json!(how)).ok_or("choose one: subscription or api-key")?;
+    let account = if name == "default" { None } else { Some(find(name)?) };
+    if let Some(key) = key {
+        let code = keys::permit(key, &place(account.as_ref().map_or("default", |a| &a.name)))?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
+    change(|config| {
+        let (place, pays_field, key_field) = match &account {
+            Some(a) => (&mut config["accounts"][&a.name], "pays", "key"),
+            None => (config, DEFAULT_PAYS, DEFAULT_KEY),
+        };
+        place[pays_field] = json!(pays_name(pays));
+        match key {
+            Some(key) => place[key_field] = json!(key),
+            None => drop(place.as_object_mut().and_then(|p| p.shift_remove(key_field))),
+        }
+        Ok(())
+    })?;
+    match key {
+        Some(key) => println!("Sessions of the account {name} now pay with the saved key {key}."),
+        None => {
+            println!("Sessions of the account {name} now pay with the {}.", how.replace("api-key", "API key"))
+        }
+    }
+    match pays {
+        Pays::Subscription => {
+            println!(
+                "Claude Code no longer sees ANTHROPIC_API_KEY there. Commands it runs in Bash still do;"
+            );
+            println!("PowerShell commands do not, for those use: sherd key run");
+        }
+        Pays::ApiKey => {
+            println!("If Claude Code asks whether to use the key, answer Yes. /status shows what is used.")
+        }
+    }
+    println!("Open sessions change when they are restarted.");
+    Ok(0)
+}
+
+fn login(account: &Account) -> Result<i32, String> {
+    let claude = claude::find().ok_or("claude was not found in PATH")?;
+    println!(
+        "Sign in to the account for {}. The browser may still be signed in to another one.\n",
+        account.name
+    );
+    let mut command = claude.command(&["auth".into(), "login".into()]);
+    apply(&mut command, Some(&text(&account.dir)));
+    let status = command.status().map_err(|e| e.to_string())?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn choose(name: &str, folder: &Path) -> Result<i32, String> {
+    let account = if name == "default" { None } else { Some(find(name)?) };
+    let mut inside = None;
+    change(|config| {
+        for a in config["accounts"].as_object_mut().into_iter().flatten().map(|(_, a)| a) {
+            if let Some(projects) = a["projects"].as_array_mut() {
+                projects.retain(|p| p.as_str().is_none_or(|p| key(&tidy(p)) != key(folder)));
+            }
+        }
+        match &account {
+            Some(a) => match config["accounts"][&a.name]["projects"].as_array_mut() {
+                Some(projects) => projects.push(json!(text(folder))),
+                None => config["accounts"][&a.name]["projects"] = json!([text(folder)]),
+            },
+            None => inside = of_folder(&read(config), folder).map(|a| a.name.clone()),
+        }
+        Ok(())
+    })?;
+    if let Some(outer) = inside {
+        println!("A folder around it still belongs to {outer}, so this one does too. See: sherd account");
+        return Ok(1);
+    }
+    println!("New sessions in {} use the account: {name}", paths::with_tilde(&text(folder)));
+    println!("Conversations that exist already stay with the account they were made with.");
+    Ok(0)
+}
+
+fn remove(account: &Account) -> Result<i32, String> {
+    install::disconnect(&account.dir)?;
+    change(|config| {
+        if let Some(accounts) = config["accounts"].as_object_mut() {
+            accounts.shift_remove(&account.name);
+        }
+        Ok(())
+    })?;
+    println!("sherd no longer uses {}. Its login and conversations are still in", account.name);
+    println!("{}; delete that folder if you do not need them.", account.dir.display());
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nearest_folder_decides() {
+        let config = json!({"accounts": {
+            "work": {"dir": "/c/work", "projects": ["/w/firm", "/w/firm/oss/mine"]},
+            "oss": {"dir": "/c/oss", "projects": ["/w/firm/oss"]},
+            "broken": {"projects": ["/w"]}, "empty": {"dir": "/c/empty"}
+        }});
+        let accounts = read(&config);
+        let of = |folder: &str| of_folder(&accounts, Path::new(folder)).map_or("", |a| &a.name);
+        assert_eq!(of("/w/firm"), "work");
+        assert_eq!(of("/w/firm/shop/src"), "work");
+        assert_eq!(of("/w/firm/oss/lib"), "oss");
+        assert_eq!(of("/w/firm/oss/mine"), "work");
+        assert_eq!(of("/w/firm2"), "");
+        assert_eq!(of("/w"), "");
+        if cfg!(windows) {
+            assert_eq!(of("/W/Firm/x"), "work");
+        }
+    }
+
+    #[test]
+    fn who_pays_is_read_per_account() {
+        let config = json!({"default_account_pays": "subscription", "accounts": {
+            "api": {"dir": "/c/api", "pays": "api-key"}, "open": {"dir": "/c/open", "pays": "??"}}});
+        assert_eq!(pays(&config, ""), Some(Pays::Subscription));
+        assert_eq!(pays(&config, &text(&default_dir())), Some(Pays::Subscription));
+        assert_eq!(pays(&config, "/c/api"), Some(Pays::ApiKey));
+        assert_eq!(pays(&config, "/c/open"), None);
+        assert_eq!(pays(&config, "/c/elsewhere"), None);
+        assert_eq!(pays(&json!({}), ""), None);
+    }
+
+    #[test]
+    fn names_are_safe_in_a_path() {
+        assert!(valid("work") && valid("my-firm_2"));
+        assert!(!["", "default", "a b", "../x", "a/b", "ş"].iter().any(|n| valid(n)));
+    }
+}

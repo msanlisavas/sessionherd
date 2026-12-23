@@ -34,6 +34,12 @@ These were found out by trying. Please do not undo them without checking again.
 - **Busy sessions wait** until they are idle and nobody has typed for two minutes, because text typed but not sent is lost and cannot be seen from outside.
 - **Closing the window is not finishing.** Only leaving from the prompt (`/exit`, Ctrl+C, Ctrl+D) ends a session for good.
 - **Claude Code's files in `~/.claude/sessions` are only a hint.** They are undocumented. Hooks are the main source.
+- **A session remembers the folder of its account.** A session passes `CLAUDE_CONFIG_DIR` on to what it starts, so the environment alone cannot tell which account another project uses.
+- **`sherd key run` ends its command when it is ended itself, but not when the command finishes.** Claude Code ends only the program it started after a timeout; a server that was started on purpose has to stay.
+- **The environment file of a session gets the name of a kept API key, never its value.** The file stays on the disk. PowerShell commands need plain values, so they go without.
+- **The key window ignores typing until it has paused.** It comes to the front by itself, and a `y` meant for another window must not allow a key.
+- **Only a key press counts in the key window.** Letting go of Enter is an event too, and once made sherd wait for more lines.
+- **`ssh` gets an answer to password and passphrase questions only.** It asks about unknown servers and one-time codes in the same way.
 - **A project's `.sessionherd.md` can only tighten the deputy's rules,** because a cloned repository could carry one.
 
 ## Where things are
@@ -56,6 +62,13 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/closed.rs` | Closed conversations, read from Claude Code's own files |
 | `src/repos.rs` | Finding repositories and starting sessions in them |
 | `src/cmd.rs` | Macros for cmd.exe |
+| `src/keys.rs` | `sherd key`: asking the person, running commands with keys, answering ssh |
+| `src/vault.rs` | Saved keys, encrypted by the operating system |
+| `src/redact.rs` | Taking keys out of output |
+| `src/accounts.rs` | Which account, meaning which Claude folder, a project uses |
+| `src/usage.rs` | Which sessions used the limit |
+| `src/keep.rs` | How long conversations are kept |
+| `src/edits.rs` | Two sessions that change the same file |
 | `src/statusline.rs` | The two lines under the prompt |
 | `src/notify.rs` | Desktop notifications |
 

@@ -1,7 +1,7 @@
 //! The folders someone works in, to start a session without looking for them: every folder Claude Code
 //! was used in, and the git repositories next to those.
 use crate::{
-    claude,
+    accounts, claude,
     closed::{self, encoded},
     flags,
     paths::{self, user_home},
@@ -33,7 +33,7 @@ impl Repo {
 }
 
 /// Windows does not tell `D:\Repos` from `d:/repos`.
-fn key(path: &Path) -> String {
+pub fn key(path: &Path) -> String {
     let text = path.to_string_lossy();
     if cfg!(windows) {
         text.to_lowercase()
@@ -43,7 +43,7 @@ fn key(path: &Path) -> String {
 }
 
 /// With the separators of this system and without one at the end.
-fn tidy(text: &str) -> PathBuf {
+pub fn tidy(text: &str) -> PathBuf {
     let path = match text.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             user_home().join(rest.trim_start_matches(['/', '\\']))
@@ -65,9 +65,15 @@ fn list_in(config: &Value, name: &str) -> Vec<PathBuf> {
 
 /// The folders Claude Code keeps settings for.
 fn used_with_claude() -> Vec<PathBuf> {
-    let dir = env::var_os("CLAUDE_CONFIG_DIR").map_or_else(user_home, PathBuf::from);
-    let known: Value = paths::read_json(&dir.join(".claude.json")).unwrap_or_default();
-    known["projects"].as_object().into_iter().flatten().map(|(path, _)| tidy(path)).collect()
+    let mut files: Vec<PathBuf> = accounts::dirs().iter().map(|d| d.join(".claude.json")).collect();
+    // The default account has it next to its folder. A test or a user may have moved everything elsewhere.
+    files.push(user_home().join(".claude.json"));
+    let known = files.iter().filter_map(|f| paths::read_json::<Value>(f));
+    known
+        .flat_map(|k| {
+            k["projects"].as_object().into_iter().flatten().map(|(p, _)| tidy(p)).collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// A share on the network can take a minute to answer that it is not there.
@@ -81,7 +87,7 @@ fn passing(path: &Path) -> bool {
     text.contains("/.claude/worktrees/")
         || path.starts_with(env::temp_dir())
         || path.starts_with(paths::state())
-        || path.starts_with(paths::claude())
+        || accounts::dirs().iter().any(|d| path.starts_with(d))
 }
 
 /// Is this a folder someone keeps repositories in? Too broad ones are not, and macOS asks the user before
@@ -221,6 +227,7 @@ pub fn new_session(repo: &Repo) -> io::Result<Record> {
     closed::adopt(Record {
         session_id: wrapper::new_uuid(),
         cwd: repo.path.to_string_lossy().into_owned(),
+        config_dir: Some(accounts::for_folder(&repo.path.to_string_lossy())),
         args: parsed.replay,
         model: parsed.model,
         effort: parsed.effort,

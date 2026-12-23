@@ -1,5 +1,5 @@
 //! `sherd install`, `uninstall` and `doctor`. Everything install adds, uninstall removes, and nothing else.
-use crate::{claude, cmd, deputy, paths, record, statusline};
+use crate::{accounts, claude, cmd, deputy, paths, record, statusline, vault};
 use serde_json::{json, Value};
 use std::{
     env, fs, io,
@@ -16,6 +16,7 @@ const EVENTS: &[(&str, Option<&str>, u64)] = &[
     ("SessionStart", None, 10),
     ("UserPromptSubmit", None, 10),
     ("PreToolUse", Some("AskUserQuestion"), deputy::HOLD_SECS + 30),
+    ("PostToolUse", Some("Edit|Write|NotebookEdit"), 10),
     ("PermissionRequest", None, deputy::HOLD_SECS + 30),
     ("Stop", None, 10),
     ("StopFailure", None, 10),
@@ -36,23 +37,25 @@ fn installed() -> PathBuf {
     paths::state().join("bin").join(exe_name())
 }
 
-/// `/sherd` inside Claude Code.
-fn skill_file() -> PathBuf {
-    paths::claude().join("skills").join("sherd").join("SKILL.md")
+/// `/sherd`, and what Claude reads when a task needs a key.
+const SKILLS: &[(&str, &str)] =
+    &[("sherd", include_str!("skill.md")), ("sherd-keys", include_str!("skill-keys.md"))];
+
+fn skill_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join("skills").join(name).join("SKILL.md")
 }
 
-fn skill(sherd: &str) -> String {
+fn skill(text: &str, sherd: &str) -> String {
     // Claude Code's Bash tool on Windows takes forward slashes too.
     let quoted = format!("\"{}\"", sherd.replace('\\', "/"));
-    let (head, body) = include_str!("skill.md").split_once("\n---\n").unwrap_or_default();
+    let (head, body) = text.split_once("\n---\n").unwrap_or_default();
     // The head is YAML, where the path stands in single quotes.
     let head = head.replace("{{sherd}}", &quoted.replace('\'', "''"));
     format!("{head}\n---\n{}", body.replace("{{sherd}}", &quoted))
 }
 
 /// Someone else's skill of the same name is not ours to change.
-fn foreign_skill() -> bool {
-    let path = skill_file();
+fn foreign_skill(path: &Path) -> bool {
     path.exists() && !fs::read(path).is_ok_and(|b| paths::decode(&b).contains(SKILL_MARK))
 }
 
@@ -113,8 +116,9 @@ fn has_bash() -> bool {
 }
 
 /// The status line that ours replaced.
-fn old_line_file() -> PathBuf {
-    paths::state().join("statusline-before.json")
+fn old_line_file(dir: &Path) -> PathBuf {
+    let name = accounts::name_of(dir.to_str()).map_or(String::new(), |n| format!("-{n}"));
+    paths::state().join(format!("statusline-before{name}.json"))
 }
 
 /// Sets our status line. False when the user has one of their own and did not ask to replace it.
@@ -434,6 +438,89 @@ fn newer() -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(exe_name())).find(|p| built(p).is_some_and(|t| t > mine))
 }
 
+/// Changes Claude Code's settings and nothing else in the file, with a copy of how it was before sherd.
+pub fn change_settings(dir: &Path, change: impl FnOnce(&mut Value)) -> Result<(), String> {
+    let path = dir.join("settings.json");
+    let left = |e: String| format!("{} was left alone: {e}", path.display());
+    let (before, mut settings) = read_settings(&path).map_err(left)?;
+    if !settings.is_object() {
+        return Err(left("it is not a JSON object".into()));
+    }
+    change(&mut settings);
+    let after = serde_json::to_string_pretty(&settings).unwrap_or_default() + "\n";
+    replace(&path, before.as_bytes(), after.as_bytes()).map_err(|e| left(e.to_string()))
+}
+
+fn add_skills(dir: &Path, sherd: &str) -> Result<(), String> {
+    for (name, text) in SKILLS {
+        let path = skill_file(dir, name);
+        if foreign_skill(&path) {
+            println!(
+                "  ! {} is a skill of yours and was left alone; /{name} is not available.",
+                path.display()
+            );
+            continue;
+        }
+        paths::write_atomic(&path, skill(text, sherd)).map_err(|e| format!("{}: {e}", path.display()))?;
+        println!("  added {}", path.display());
+    }
+    Ok(())
+}
+
+/// What `install` does in Claude Code's folder, for the folder of another account.
+pub fn connect(dir: &Path) -> Result<(), String> {
+    let sherd = installed();
+    if !sherd.is_file() {
+        return Err("run sherd install first".into());
+    }
+    let sherd = sherd.to_string_lossy();
+    let mut problem = None;
+    change_settings(dir, |settings| match with_hooks(settings.clone(), &sherd) {
+        Ok(mut changed) => {
+            with_line(&mut changed, &line_command(&sherd, has_bash()), false, |_| {});
+            *settings = changed;
+        }
+        Err(e) => problem = Some(e),
+    })?;
+    if let Some(e) = problem {
+        return Err(format!("the settings in {} were left alone: {e}", dir.display()));
+    }
+    add_skills(dir, &sherd)
+}
+
+pub fn disconnect(dir: &Path) -> Result<(), String> {
+    if dir.join("settings.json").is_file() {
+        change_settings(dir, |settings| {
+            *settings = without_hooks(settings.take());
+            without_line(settings, paths::read_json(&old_line_file(dir)));
+        })?;
+    }
+    for path in SKILLS.iter().map(|(name, _)| skill_file(dir, name)) {
+        if path.exists() && !foreign_skill(&path) && fs::remove_file(&path).is_ok() {
+            println!("  removed {}", path.display());
+            // Only when nothing else is in it.
+            let _ = path.parent().map(fs::remove_dir);
+        }
+    }
+    Ok(())
+}
+
+/// The folders of the accounts, without the one that `install` and `uninstall` treat anyway.
+fn other_accounts() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = accounts::all().into_iter().map(|a| a.dir).filter(|d| d.is_dir()).collect();
+    dirs.retain(|d| *d != main_dir());
+    dirs
+}
+
+/// Inside a session of another account the variable points there, but the setup is the one of the user.
+fn main_dir() -> PathBuf {
+    let dir = paths::claude();
+    match accounts::name_of(dir.to_str()) {
+        Some(_) => paths::user_home().join(".claude"),
+        None => dir,
+    }
+}
+
 pub fn install(at_login: bool, replace_line: bool) -> i32 {
     if let Some(newer) = newer() {
         println!("Found a newer version: {}", newer.display());
@@ -447,7 +534,7 @@ pub fn install(at_login: bool, replace_line: bool) -> i32 {
             Err(e) => fail(&newer.display().to_string(), e),
         };
     }
-    let settings_path = paths::claude().join("settings.json");
+    let settings_path = main_dir().join("settings.json");
     // Read first: a broken settings file must stop us before anything changes.
     let (before, settings) = match read_settings(&settings_path) {
         Ok(found) => found,
@@ -466,10 +553,10 @@ pub fn install(at_login: bool, replace_line: bool) -> i32 {
     let command = line_command(&sherd, has_bash());
     let mut kept = Ok(());
     let has_line = with_line(&mut settings, &command, replace_line, |old| {
-        kept = paths::write_json(&old_line_file(), old);
+        kept = paths::write_json(&old_line_file(&main_dir()), old);
     });
     if let Err(e) = kept {
-        return fail(&old_line_file().display().to_string(), e);
+        return fail(&old_line_file(&main_dir()).display().to_string(), e);
     }
     if !has_line {
         println!("  ! You have a status line of your own, so it was left alone.");
@@ -495,13 +582,13 @@ pub fn install(at_login: bool, replace_line: bool) -> i32 {
         Ok(false) => {}
         Err(e) => return fail("cmd.exe was left alone", e),
     }
-    let path = skill_file();
-    if foreign_skill() {
-        println!("  ! {} is a skill of yours and was left alone; /sherd is not available.", path.display());
-    } else if let Err(e) = paths::write_atomic(&path, skill(&sherd)) {
-        return fail(&path.display().to_string(), e);
-    } else {
-        println!("  added {}", path.display());
+    if let Err(e) = add_skills(&main_dir(), &sherd) {
+        return fail("the skills", e);
+    }
+    for dir in other_accounts() {
+        if let Err(e) = connect(&dir) {
+            return fail(&accounts::title_of(&dir), e);
+        }
     }
     if at_login {
         if let Some((path, text)) = login_file(&sherd) {
@@ -518,11 +605,11 @@ pub fn install(at_login: bool, replace_line: bool) -> i32 {
 
 pub fn uninstall() -> i32 {
     let mut code = 0;
-    let settings_path = paths::claude().join("settings.json");
+    let settings_path = main_dir().join("settings.json");
     match read_settings(&settings_path) {
         Ok((before, settings)) if !before.trim().is_empty() => {
             let mut clean = without_hooks(settings.clone());
-            without_line(&mut clean, paths::read_json(&old_line_file()));
+            without_line(&mut clean, paths::read_json(&old_line_file(&main_dir())));
             if clean != settings {
                 let after = serde_json::to_string_pretty(&clean).unwrap_or_default() + "\n";
                 if let Err(e) = replace(&settings_path, before.as_bytes(), after.as_bytes()) {
@@ -543,10 +630,17 @@ pub fn uninstall() -> i32 {
         Ok(false) => {}
         Err(e) => code = fail("cmd.exe was left alone", e),
     }
-    if skill_file().exists() && !foreign_skill() && fs::remove_file(skill_file()).is_ok() {
-        println!("  removed {}", skill_file().display());
-        // Only when nothing else is in it.
-        let _ = skill_file().parent().map(fs::remove_dir);
+    for path in SKILLS.iter().map(|(name, _)| skill_file(&main_dir(), name)) {
+        if path.exists() && !foreign_skill(&path) && fs::remove_file(&path).is_ok() {
+            println!("  removed {}", path.display());
+            // Only when nothing else is in it.
+            let _ = path.parent().map(fs::remove_dir);
+        }
+    }
+    for dir in other_accounts() {
+        if let Err(e) = disconnect(&dir) {
+            code = fail(&accounts::title_of(&dir), e);
+        }
     }
     if let Some((path, _)) = login_file("") {
         if fs::remove_file(&path).is_ok() {
@@ -555,12 +649,16 @@ pub fn uninstall() -> i32 {
     }
     println!("Removed. Running sessions are not affected; open a new terminal for plain claude.");
     println!("The program, records and rules stay in {}.", paths::state().display());
+    let keys = vault::names().len();
+    if keys > 0 {
+        println!("{keys} saved keys stay too. Delete them first with: sherd key remove --all");
+    }
     println!("Delete that folder once no managed session is open to remove everything.");
     code
 }
 
-fn has_hooks() -> Result<bool, String> {
-    let (_, settings) = read_settings(&paths::claude().join("settings.json"))?;
+fn has_hooks(dir: &Path) -> Result<bool, String> {
+    let (_, settings) = read_settings(&dir.join("settings.json"))?;
     Ok(EVENTS.iter().all(|(event, ..)| {
         settings["hooks"][event].as_array().is_some_and(|groups| {
             groups.iter().any(|g| g["hooks"].as_array().is_some_and(|h| h.iter().any(is_ours)))
@@ -570,7 +668,7 @@ fn has_hooks() -> Result<bool, String> {
 
 /// `sherd install` was run.
 pub fn hooked() -> bool {
-    has_hooks().unwrap_or(false)
+    has_hooks(&main_dir()).unwrap_or(false)
 }
 
 pub fn doctor() -> i32 {
@@ -594,7 +692,11 @@ pub fn doctor() -> i32 {
         None => check(false, "claude", "not found in PATH"),
     }
     check(installed().is_file(), &format!("program: {}", installed().display()), "run sherd install");
-    match has_hooks() {
+    for a in accounts::all() {
+        let found = has_hooks(&a.dir).unwrap_or(false);
+        check(found, &format!("hooks for the account {}", a.name), "run sherd install");
+    }
+    match has_hooks(&main_dir()) {
         Ok(found) => check(found, "hooks in Claude Code's settings", "run sherd install"),
         Err(e) => check(false, "Claude Code's settings", &e),
     }
@@ -606,6 +708,9 @@ pub fn doctor() -> i32 {
     }
     if cfg!(windows) {
         check(cmd::installed(), "claude command in cmd.exe", "run sherd install");
+    }
+    if let Some(why) = vault::problem() {
+        println!("     keys: {why}");
     }
     let live = claude::all_live();
     let known = live.iter().filter(|l| l.status().is_some()).count();
@@ -700,7 +805,7 @@ mod tests {
 
     #[test]
     fn the_skill_runs_the_installed_program() {
-        let text = skill(r"C:\it's\sherd.exe");
+        let text = skill(SKILLS[0].1, r"C:\it's\sherd.exe");
         assert!(text.starts_with("---\nname: sherd\n"));
         assert!(text.contains(r#"  - 'Bash("C:/it''s/sherd.exe" status)'"#), "{text}");
         assert!(text.contains(r#"quotes included: "C:/it's/sherd.exe""#));

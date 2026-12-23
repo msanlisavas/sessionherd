@@ -51,6 +51,12 @@ The first line is this session: model, context used, git, pull request, folder a
 | Tell several sessions the same thing | `sherd send "Commit what you have"` |
 | See what every session is doing | `sherd` or `sherd status` |
 | Have questions answered while you are away | `sherd away`, then `sherd back` |
+| See which sessions used your limit, and why | `sherd usage`, or `--week` |
+| Use another Claude account in some projects | `sherd account`, see [Accounts](#two-accounts) |
+| Keep conversations longer than 30 days | `sherd keep 365` |
+| Let commands use a key that Claude does not see | `sherd key`, see [Keys](#keys) |
+
+All of this is also in `sherd` itself: press `?`.
 
 You also get a desktop notification when a session needs you, or finishes something that took a while.
 
@@ -77,7 +83,7 @@ Open a new terminal and use `claude` as you always do. Sessions that are open ri
 - copies itself to `~/.sessionherd/bin`
 - adds hooks and a status line to `~/.claude/settings.json`; your own hooks and status line stay as they are
 - adds a `claude` function to your shell: PowerShell, bash, zsh or fish (in `cmd.exe` a macro, set through the `AutoRun` registry value)
-- adds the `/sherd` skill to `~/.claude/skills`
+- adds two skills to `~/.claude/skills`: `/sherd`, and `sherd-keys`, which tells Claude how to use [keys](#keys)
 
 Add `--at-login` to see interrupted sessions when you log in. `sherd doctor` checks the setup.
 
@@ -93,6 +99,94 @@ To update, install the new version the same way and run `sherd install` again. `
 - Sessions with a **background command** (a dev server, say) or a scheduled wakeup wait too. `--force` ends the command.
 
 Two things to know. Text you typed in a tab but did not send is lost when that tab changes. And the first message afterwards may re-read the whole conversation uncached, which uses more of your limit.
+
+## Where the limit went
+
+```
+> sherd usage
+What used your limit in the last 5 hours:
+
+ 60%  website · Pricing page
+      open now, opus-5-6, long conversation: 241k tokens at each step
+ 23%  billing-api · Invoice rounding fix
+      open now, opus-5-6, read from the start again after breaks
+ 12%  shop · Search
+      sonnet-5-6, 86% by its subagents
+```
+
+`/usage` in Claude Code shows how much of the limit is left and splits it by skill and plugin; this splits it by session. It is an estimate from the conversations on your computer and list prices.
+
+## Two accounts
+
+For a work and a personal Claude account on one computer. Add the second one, then say which folder it is for:
+
+```
+sherd account add work
+sherd account use work ~/code/firm
+```
+
+From then on `claude` uses the work account in `~/code/firm` and everything below it, and your usual account elsewhere. Sessions come back with the account they were started with. The list, `sherd usage` and the status line say which account a session belongs to when it is not the usual one.
+
+Claude Code keeps each account in a folder of its own, here `~/.claude-work`. Settings, skills and conversations are not shared between accounts. It works for `claude` in a terminal, not in IDEs or the desktop app. If you set `CLAUDE_CONFIG_DIR` yourself, that wins.
+
+### Subscription or API key
+
+If `ANTHROPIC_API_KEY` is set on your computer, Claude Code may use that key instead of your subscription, and `claude -p` always does. Choose per account:
+
+```
+sherd account pays default subscription
+sherd account add api --api-key
+```
+
+To give an account an API key of its own, name one of your [saved keys](#keys). You are asked for it if it is not saved yet:
+
+```
+sherd account pays api api-key CLIENT_KEY
+```
+
+Claude Code gets that key, but the Bash commands it runs do not. PowerShell commands can see it.
+
+An account you add pays with its subscription unless you say `--api-key`. With a subscription, Claude Code itself does not get the key, but the Bash commands it runs still do, so your scripts keep working. PowerShell commands do not get it, nor variables that other hooks set through `CLAUDE_ENV_FILE`; use [`sherd key run`](#keys) for them. This works where `claude` goes through sherd: in your terminals, not in scheduled tasks.
+
+### Away mode
+
+The [deputy](#the-deputy) reads and answers only sessions of the account it runs in: the one of the folder where you type `sherd away`.
+
+## Two sessions, one file
+
+When a session changes a file that another open session changed within the last hour, sherd tells you once, and tells Claude to check that nothing was undone. It sees edits made with Claude's edit tools, not those made by shell commands. Sessions in separate [worktrees](https://code.claude.com/docs/en/worktrees) do not get in each other's way in the first place.
+
+## Keys
+
+Claude can use your API keys, `.env` values and SSH passphrases without having them in the chat. There is nothing to learn: say what you want done. When a key is missing, Claude asks for it by name and a small window opens:
+
+```
+  A key is needed
+
+      STRIPE_KEY
+
+  Project   ~/repos/shop
+  Command   curl -s https://api.stripe.com/v1/balance -H "Authorization: Bearer $STRIPE_KEY"
+
+  Paste it here and press Enter. It is encrypted on this computer and stays out of the chat.
+  Esc refuses.
+```
+
+Your operating system encrypts it: DPAPI on Windows, the Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux. The command gets the key as an environment variable. If the command prints it, Claude sees `[key STRIPE_KEY]` instead. Another project that wants the same key has to ask you first.
+
+| You want to | Command |
+|---|---|
+| See your keys and which projects may use them | `sherd key` |
+| Move a `.env` file into sherd | `sherd key import .env` |
+| Run something with a key yourself | `sherd key run STRIPE_KEY -- npm test` |
+| Use a server whose password or passphrase you saved | `sherd key run --ssh my-server -- ssh deploy@example.com` |
+| Replace or delete a key | `sherd key add STRIPE_KEY`, `sherd key remove STRIPE_KEY` |
+| See when a key was used, and by which command | `sherd key log` |
+
+> [!WARNING]
+> This keeps keys out of chats, logs and commits. **It does not stop a session that sets out to steal one.** The command that gets a key can send it anywhere, only the usual spellings of a key are hidden in output, and programs that run as you can reach what you saved. Allow a key only in projects you trust, and prefer keys with few rights.
+
+Linux needs `secret-tool` (package `libsecret-tools` or `libsecret`) and an unlocked keyring, so servers without a desktop are not supported yet. Without a window, over SSH for example, sherd says which command to run yourself.
 
 ## The deputy
 
@@ -137,7 +231,7 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 - In `cmd.exe`, `claude` and `sherd` work where you type them, not inside batch files.
 - Live status comes partly from files Claude Code does not document. If they change, status gets less precise and `sherd doctor` says so.
 - Sessions in IDEs, `claude -p` and background sessions are not managed.
-- Claude Code deletes old conversations after 30 days by default (`cleanupPeriodDays`).
+- Claude Code deletes conversations 30 days after they were last used, unless you change that. `sherd` warns you three days before, and `sherd keep 365` sets `cleanupPeriodDays` in your Claude Code settings.
 
 ## Settings
 
@@ -148,7 +242,7 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 | `SESSIONHERD_CLAUDE` | Path of the claude program |
 | `SESSIONHERD_QUIET_SECS` | How long to wait for a quiet keyboard. Default 120 |
 
-`~/.sessionherd/config.json` turns things off: `{"notify": false, "offer_restore": false}` stops notifications and the question about interrupted sessions when you start `claude`.
+`~/.sessionherd/config.json` turns things off: `{"notify": false, "offer_restore": false}` stops notifications and the question about interrupted sessions when you start `claude`. `"warn_same_files": false` stops the warning about files that two sessions change.
 
 Repositories are found by themselves: every folder you used Claude Code in, and the git repositories next to it. Whole drives, your home folder and Downloads are not searched, nor Documents and Desktop on macOS. More in the same file:
 
