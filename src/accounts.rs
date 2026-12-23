@@ -1,7 +1,7 @@
 //! Several Claude accounts side by side. Claude Code keeps an account, its settings and its conversations
 //! in one folder, chosen with `CLAUDE_CONFIG_DIR`. sherd picks the folder that belongs to the project.
 use crate::{
-    claude, hook, install, paths,
+    claude, hook, install, keys, paths,
     record::Record,
     repos::{key, tidy},
 };
@@ -26,6 +26,7 @@ pub struct Account {
 
 /// Where the setting of the default account is. It has no entry of its own.
 const DEFAULT_PAYS: &str = "default_account_pays";
+const DEFAULT_KEY: &str = "default_account_key";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pays {
@@ -144,9 +145,12 @@ pub fn same(a: &Record, b: &Record) -> bool {
 }
 
 /// Claude Code prefers these to the login of an account.
-const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
+const API_KEY: &str = "ANTHROPIC_API_KEY";
+const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", API_KEY, "CLAUDE_CODE_OAUTH_TOKEN"];
 /// Before the name of a credential that a session has, but that Claude Code itself must not use.
 const KEPT: &str = "SESSIONHERD_KEPT_";
+/// Set when the API key is the saved one of the account.
+const ACCOUNT_KEY: &str = "SESSIONHERD_ACCOUNT_KEY";
 
 fn variable(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
@@ -164,19 +168,54 @@ fn pays(config: &Value, config_dir: &str) -> Option<Pays> {
     read(config).into_iter().find(|a| is(&a.dir, config_dir))?.pays
 }
 
+/// The saved key that an account pays with, and the name under which that is allowed.
+fn saved_key(config: &Value, config_dir: &str) -> Option<(String, String)> {
+    let (account, key) = if config_dir.is_empty() || is(&default_dir(), config_dir) {
+        ("default".to_string(), &config[DEFAULT_KEY])
+    } else {
+        let name = read(config).into_iter().find(|a| is(&a.dir, config_dir))?.name;
+        let key = &config["accounts"][&name]["key"];
+        (name, key)
+    };
+    Some((key.as_str()?.to_string(), place(&account)))
+}
+
+/// Stands where a key has the folder of a project.
+fn place(account: &str) -> String {
+    format!("{}{account}", keys::ACCOUNT)
+}
+
 fn choose_credential(command: &mut Command, config_dir: Option<&str>) {
     let current = variable(VAR).unwrap_or_default();
     let dir = config_dir.unwrap_or(&current);
-    let login = pays(&paths::config(), dir) == Some(Pays::Subscription);
+    let config = paths::config();
+    let pays = pays(&config, dir);
+    let login = pays == Some(Pays::Subscription);
+    let saved = saved_key(&config, dir).filter(|_| pays == Some(Pays::ApiKey));
+    let from_account = variable(ACCOUNT_KEY).is_some();
+    command.env_remove(ACCOUNT_KEY);
     for name in CREDENTIALS {
         let kept = format!("{KEPT}{name}");
+        // The key of the account that this program runs in is for that account alone.
+        let own = variable(name).filter(|_| !(from_account && name == API_KEY));
         // A session of a subscription may start one that pays with the key.
-        let Some(value) = variable(name).or_else(|| variable(&kept)) else { continue };
+        let Some(value) = own.or_else(|| variable(&kept)) else {
+            command.env_remove(name);
+            continue;
+        };
         // On a computer without a browser this token is the login of the default account.
-        if login && !(dir.is_empty() && name == "CLAUDE_CODE_OAUTH_TOKEN") {
+        let is_login = dir.is_empty() && name == "CLAUDE_CODE_OAUTH_TOKEN";
+        if saved.is_some() || login && !is_login {
             command.env_remove(name).env(kept, value);
         } else {
             command.env(name, value).env_remove(kept);
+        }
+    }
+    if let Some((name, place)) = saved {
+        match keys::for_account(&name, &place) {
+            Ok(value) => drop(command.env(API_KEY, value).env(ACCOUNT_KEY, "1")),
+            // Never pay with another key instead.
+            Err(e) => eprintln!("sherd: this account has no key now: {e}"),
         }
     }
 }
@@ -186,10 +225,15 @@ fn choose_credential(command: &mut Command, config_dir: Option<&str>) {
 pub fn hand_to_commands() {
     let Some(file) = env::var_os("CLAUDE_ENV_FILE") else { return };
     let before = fs::read_to_string(&file).unwrap_or_default();
+    // The key of the account is for Claude Code, not for what it runs.
+    let unset = format!("unset {API_KEY}\n");
+    let unset =
+        variable(ACCOUNT_KEY).map(|_| unset).filter(|_| variable(&format!("{KEPT}{API_KEY}")).is_none());
     let lines: String = CREDENTIALS
         .into_iter()
         .filter(|name| variable(&format!("{KEPT}{name}")).is_some())
         .map(|name| format!("export {name}=\"${KEPT}{name}\"\n"))
+        .chain(unset)
         .filter(|line| !before.contains(line.as_str()))
         .collect();
     if !lines.is_empty() {
@@ -280,7 +324,8 @@ pub fn main(args: &[String]) -> Result<i32, String> {
         [] | ["list"] => Ok(list()),
         ["add", name] => add(name, Pays::Subscription),
         ["add", name, "--api-key"] | ["add", "--api-key", name] => add(name, Pays::ApiKey),
-        ["pays", name, how] => set_pays(name, how),
+        ["pays", name, how] => set_pays(name, how, None),
+        ["pays", name, "api-key", key] => set_pays(name, "api-key", Some(key)),
         ["use", name] | ["use", name, _] => choose(name, &here(args.get(2))?),
         ["login", name] => login(&find(name)?),
         ["remove", name] => remove(&find(name)?),
@@ -305,9 +350,12 @@ fn list() -> i32 {
         return 0;
     }
     let default = pays(&paths::config(), "");
-    println!("default  every folder that is not listed below{}", Pays::text(default));
+    let config = paths::config();
+    let key = |dir: &str| saved_key(&config, dir).map_or(String::new(), |(name, _)| format!(" {name}"));
+    println!("default  every folder that is not listed below{}{}", Pays::text(default), key(""));
     for a in &accounts {
-        println!("{}  {}{}", a.name, paths::with_tilde(&text(&a.dir)), Pays::text(a.pays));
+        let dir = text(&a.dir);
+        println!("{}  {}{}{}", a.name, paths::with_tilde(&dir), Pays::text(a.pays), key(&dir));
         for p in &a.projects {
             println!("    {}", paths::with_tilde(&text(p)));
         }
@@ -343,7 +391,7 @@ fn add(name: &str, pays: Pays) -> Result<i32, String> {
     let account = find(name)?;
     let code = if pays == Pays::ApiKey {
         println!(
-            "It pays with ANTHROPIC_API_KEY. The first session asks whether to use the key: answer Yes."
+            "It pays with ANTHROPIC_API_KEY, or a key of its own: sherd account pays {name} api-key KEYNAME\nThe first session asks whether to use the key: answer Yes."
         );
         if variable("ANTHROPIC_API_KEY").is_none() {
             println!("! ANTHROPIC_API_KEY is not set in this terminal.");
@@ -366,17 +414,33 @@ fn pays_name(pays: Pays) -> &'static str {
     }
 }
 
-fn set_pays(name: &str, how: &str) -> Result<i32, String> {
+fn set_pays(name: &str, how: &str, key: Option<&str>) -> Result<i32, String> {
     let pays = Pays::from(&json!(how)).ok_or("choose one: subscription or api-key")?;
     let account = if name == "default" { None } else { Some(find(name)?) };
+    if let Some(key) = key {
+        let code = keys::permit(key, &place(account.as_ref().map_or("default", |a| &a.name)))?;
+        if code != 0 {
+            return Ok(code);
+        }
+    }
     change(|config| {
-        match &account {
-            Some(a) => config["accounts"][&a.name]["pays"] = json!(pays_name(pays)),
-            None => config[DEFAULT_PAYS] = json!(pays_name(pays)),
+        let (place, pays_field, key_field) = match &account {
+            Some(a) => (&mut config["accounts"][&a.name], "pays", "key"),
+            None => (config, DEFAULT_PAYS, DEFAULT_KEY),
+        };
+        place[pays_field] = json!(pays_name(pays));
+        match key {
+            Some(key) => place[key_field] = json!(key),
+            None => drop(place.as_object_mut().and_then(|p| p.shift_remove(key_field))),
         }
         Ok(())
     })?;
-    println!("Sessions of the account {name} now pay with the {}.", how.replace("api-key", "API key"));
+    match key {
+        Some(key) => println!("Sessions of the account {name} now pay with the saved key {key}."),
+        None => {
+            println!("Sessions of the account {name} now pay with the {}.", how.replace("api-key", "API key"))
+        }
+    }
     match pays {
         Pays::Subscription => {
             println!(

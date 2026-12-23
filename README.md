@@ -138,6 +138,14 @@ sherd account pays default subscription
 sherd account add api --api-key
 ```
 
+To give an account an API key of its own, name one of your [saved keys](#keys). You are asked for it if it is not saved yet:
+
+```
+sherd account pays api api-key CLIENT_KEY
+```
+
+Claude Code gets that key, but the Bash commands it runs do not. PowerShell commands can see it.
+
 An account you add pays with its subscription unless you say `--api-key`. With a subscription, Claude Code itself does not get the key, but the Bash commands it runs still do, so your scripts keep working. PowerShell commands do not get it, nor variables that other hooks set through `CLAUDE_ENV_FILE`; use [`sherd key run`](#keys) for them. This works where `claude` goes through sherd: in your terminals, not in scheduled tasks.
 
 ### Away mode

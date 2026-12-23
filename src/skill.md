@@ -29,7 +29,7 @@ Use the Bash tool. Always start it exactly like this, quotes included: {{sherd}}
 | `apply` | Does what is queued without waiting for a quiet keyboard |
 | `usage` | Which sessions used the limit in the last 5 hours and why. `--week` for 7 days |
 | `keep` | How long Claude Code keeps conversations and which go soon. `keep 365` changes it |
-| `account` | Which Claude account each project folder uses. `account use <name> <folder>` changes it for new sessions. `account pays <name> subscription` or `api-key` changes what pays; only when the user asks for it |
+| `account` | Which Claude account each project folder uses. `account use <name> <folder>` changes it for new sessions. `account pays <name> subscription` or `api-key [saved key]` changes what pays; only when the user asks for it |
 | `back` | Ends away mode and shows what was answered |
 
 Add session or folder names at the end to limit a command to those. Without names it means all sessions, this one included; so name the sessions when the person means only some.

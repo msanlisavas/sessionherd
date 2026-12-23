@@ -41,6 +41,8 @@ const HELP: &str = "sherd key: let commands use keys that Claude does not see
 
 /// Set for ssh, which then starts sherd to ask for the password.
 pub const ASKPASS_VAR: &str = "SESSIONHERD_ASKPASS";
+/// Begins what is allowed to use a key when that is an account and not a project.
+pub const ACCOUNT: &str = "account:";
 const LOG_LIMIT: u64 = 1_000_000;
 
 /// What the window shows and answers.
@@ -81,6 +83,32 @@ fn allow(name: &str, project: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The key an account pays with, if the person allowed that.
+pub fn for_account(name: &str, account: &str) -> Result<String, String> {
+    match vault::get(name)? {
+        Some(key) if allowed(&key, account) => Ok(key.value),
+        Some(_) => Err(format!("{name} is not allowed for it. Use: sherd account pays")),
+        None => Err(format!("there is no key {name}")),
+    }
+}
+
+/// Asks the person whether an account may use a key, and for the key if it is not saved yet.
+pub fn permit(name: &str, account: &str) -> Result<i32, String> {
+    if !vault::valid(name) {
+        return Err(format!("{} is no name for a key", paths::clean(name)));
+    }
+    if for_account(name, account).is_ok() {
+        return Ok(0);
+    }
+    if let Some(why) = vault::problem() {
+        return Err(why.into());
+    }
+    if by_hand() {
+        return Ok(!settle(name, account, "") as i32);
+    }
+    ask(vec![name.into()], account.into(), "", false)
+}
+
 /// A person at a terminal, not a program and not Claude.
 fn by_hand() -> bool {
     env::var_os("CLAUDECODE").is_none() && io::stdin().is_terminal() && io::stdout().is_terminal()
@@ -105,7 +133,7 @@ pub fn main(args: &[String]) -> Result<i32, String> {
             if by_hand() {
                 return Ok(names()?.iter().all(|n| ask_key(n, &project(), "")) as i32 ^ 1);
             }
-            ask(names()?, "", true)
+            ask(names()?, project(), "", true)
         }
         "allow" => {
             let names = names()?;
@@ -115,7 +143,7 @@ pub fn main(args: &[String]) -> Result<i32, String> {
                 }
             }
             if !by_hand() {
-                return ask(names, "", false);
+                return ask(names, project(), "", false);
             }
             for name in &names {
                 allow(name, &project())?;
@@ -366,7 +394,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         let code = if by_hand() {
             open.iter().all(|n| settle(n, &project, "")) as i32 ^ 1
         } else {
-            ask(open, &plan.command.join(" "), false)?
+            ask(open, project.clone(), &plan.command.join(" "), false)?
         };
         if code != 0 {
             return Ok(code);
@@ -505,8 +533,7 @@ fn log(keys: &str, project: &str, command: &str) {
 // ---- Asking the person ----
 
 /// Opens a window and waits for the answer. `replace` asks for the key even when there is one.
-fn ask(names: Vec<String>, command: &str, replace: bool) -> Result<i32, String> {
-    let project = project();
+fn ask(names: Vec<String>, project: String, command: &str, replace: bool) -> Result<i32, String> {
     let list = names.join(" ");
     let todo =
         if names.iter().any(|n| replace || !matches!(vault::get(n), Ok(Some(_)))) { "add" } else { "allow" };
@@ -521,6 +548,13 @@ fn ask(names: Vec<String>, command: &str, replace: bool) -> Result<i32, String> 
     }
     if !terminal::popup(&args) {
         let _ = fs::remove_file(&file);
+        if let Some(account) = project.strip_prefix(ACCOUNT) {
+            eprintln!(
+                "sherd: no window could be opened. The person has to run this in a terminal of their own:"
+            );
+            eprintln!("  sherd account pays {account} api-key {list}");
+            return Ok(3);
+        }
         eprintln!("sherd: no window could be opened. The person has to run this in a terminal of their own,");
         eprintln!("in the folder {}:", paths::clean(&project));
         eprintln!("  sherd key {todo} {list}");
@@ -602,7 +636,10 @@ fn say(text: &str) {
 
 fn intro(title: &str, name: &str, project: &str, command: &str) {
     let mut text = format!("\n  {title}\n\n      {}\n\n", paths::clean(name));
-    text += &format!("  Project   {}\n", paths::clean(&paths::with_tilde(project)));
+    text += &match project.strip_prefix(ACCOUNT) {
+        Some(account) => format!("  To pay for the Claude account   {}\n", paths::clean(account)),
+        None => format!("  Project   {}\n", paths::clean(&paths::with_tilde(project))),
+    };
     if !command.is_empty() {
         text += &format!("  Command   {}\n", paths::clean(command));
     }
@@ -610,8 +647,15 @@ fn intro(title: &str, name: &str, project: &str, command: &str) {
 }
 
 fn ask_allow(name: &str, project: &str, command: &str) -> bool {
-    intro("May this project use a key you saved?", name, project, command);
-    say("  Commands in this project can then use it without asking again.\n\n  y = allow    n = refuse  ");
+    let account = project.starts_with(ACCOUNT);
+    let who = if account { "account" } else { "project" };
+    intro(&format!("May this {who} use a key you saved?"), name, project, command);
+    say(if account {
+        "  Its sessions then pay with this key."
+    } else {
+        "  Commands in this project can then use it without asking again."
+    });
+    say("\n\n  y = allow    n = refuse  ");
     let yes = with_keys(|| loop {
         match key(None) {
             Input::Key(KeyCode::Char('y' | 'Y'), _) => return true,
@@ -654,7 +698,7 @@ fn ask_key(name: &str, project: &str, command: &str) -> bool {
             say(&format!("\n\n  ! Not saved: {e}\n"));
             return false;
         }
-        say(&format!("\n\n  Saved, {count} characters. Commands in this project can use it.\n"));
+        say(&format!("\n\n  Saved, {count} characters. It can be used now.\n"));
         if short {
             say("  It is very short, so it cannot be hidden if a command prints it.\n");
         }

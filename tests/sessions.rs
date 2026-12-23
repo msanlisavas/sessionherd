@@ -1035,3 +1035,50 @@ fn a_key_that_beats_the_accounts_is_mentioned() {
     assert_eq!(handed, "export ANTHROPIC_API_KEY=\"$SESSIONHERD_KEPT_ANTHROPIC_API_KEY\"\n");
     assert!(!w.root.join("api.env").exists());
 }
+
+#[test]
+fn an_account_pays_with_a_saved_key_of_its_own() {
+    let w = World::new("ownkey");
+    let state = w.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let config = json!({"accounts": {"api": {"dir": w.root.join("api"), "projects": []}}});
+    fs::write(state.join("config.json"), config.to_string()).unwrap();
+    fs::write(w.root.join("env"), "TOKEN=client-key-123\n").unwrap();
+    let env = w.root.join("env").to_string_lossy().into_owned();
+    assert_eq!(w.sherd(&["key", "import", &env, "--as", "x"]).0, 0);
+    // A saved key is not enough: without the person nothing changes.
+    let (code, text) = w.sherd(&["account", "pays", "api", "api-key", "x/TOKEN"]);
+    assert!(code == 3 && text.contains("sherd account pays api api-key x/TOKEN"), "{code} {text}");
+    assert_eq!(fs::read_to_string(state.join("config.json")).unwrap(), config.to_string());
+
+    // Nor does writing it into the settings help, and no other key pays instead.
+    let mut forged = config.clone();
+    forged["accounts"]["api"]["pays"] = json!("api-key");
+    forged["accounts"]["api"]["key"] = json!("x/TOKEN");
+    fs::write(state.join("config.json"), forged.to_string()).unwrap();
+    let used = |fake: &str, ordinary: Option<&str>| {
+        let mut c = w.command(fake, &["run", "-p", "x", "--session-id", "s", "--", "x"]);
+        c.env_remove("ANTHROPIC_API_KEY").env("CLAUDE_CONFIG_DIR", w.root.join("api"));
+        c.env("CLAUDE_ENV_FILE", w.root.join(format!("{fake}.env")));
+        ordinary.map(|k| c.env("ANTHROPIC_API_KEY", k));
+        let mut child = c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        w.ready(fake, 1);
+        w.order(fake, "exit");
+        let _ = child.wait();
+        w.log(fake).lines().find_map(|l| l.strip_prefix("key ")).unwrap().to_string()
+    };
+    assert_eq!(used("forged", Some("ordinary-key")), "none");
+
+    // What the person's answer saves. Only here are test keys plain enough to write it.
+    #[cfg(unix)]
+    {
+        let hex = |t: &str| t.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let key = json!({"value": "client-key-123", "projects": ["account:api"], "hide": true});
+        fs::write(state.join("keys").join("x+TOKEN.key"), hex(&key.to_string())).unwrap();
+        assert_eq!(used("own", Some("ordinary-key")), "client-key-123");
+        let handed = |fake: &str| fs::read_to_string(w.root.join(format!("{fake}.env"))).unwrap();
+        assert_eq!(handed("own"), "export ANTHROPIC_API_KEY=\"$SESSIONHERD_KEPT_ANTHROPIC_API_KEY\"\n");
+        assert_eq!(used("alone", None), "client-key-123");
+        assert_eq!(handed("alone"), "unset ANTHROPIC_API_KEY\n");
+    }
+}
