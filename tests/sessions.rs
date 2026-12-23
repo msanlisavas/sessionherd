@@ -1175,6 +1175,21 @@ fn the_page_takes_files() {
     assert!(path.ends_with("/shot ö.png") && Path::new(path).starts_with(w.root.join("state").join("files")));
     assert_eq!(fs::read_to_string(path).unwrap(), big);
 
+    // The same content is kept once.
+    let named = "POST /file?name=a.txt&id=0123456789abcdef";
+    assert_eq!(page.raw(named, &page.headers(), "x"), page.raw(named, &page.headers(), "x"));
+    assert_eq!(fs::read_dir(w.root.join("state").join("files")).unwrap().count(), 2);
+
+    // A file that is on the computer is not copied.
+    let own = w.root.join("my work; ö").join("plan ü.md");
+    fs::write(&own, "plan").unwrap();
+    let at = fs::metadata(&own).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let mut known = json!({"name": "plan ü.md", "size": 4, "at": at.as_millis() as u64});
+    let found = page.ask("POST /find-file", known.clone());
+    assert_eq!(fs::canonicalize(found["path"].as_str().unwrap()).unwrap(), fs::canonicalize(&own).unwrap());
+    known["size"] = json!(5);
+    assert!(page.ask("POST /find-file", known)["path"].is_null());
+
     // It reaches Claude Code in one piece.
     let _open = page.connect("GET /events", &page.headers(), "");
     let tab = w.session()["tab"].as_str().unwrap().to_string();

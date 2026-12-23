@@ -77,7 +77,7 @@ fn used_with_claude() -> Vec<PathBuf> {
 }
 
 /// A share on the network can take a minute to answer that it is not there.
-fn on_network(path: &Path) -> bool {
+pub fn on_network(path: &Path) -> bool {
     path.to_string_lossy().starts_with(r"\\")
 }
 

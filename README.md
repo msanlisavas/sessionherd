@@ -16,7 +16,7 @@ Use it in the terminal or as a page in your browser. One small program, `sherd`:
 
 - **See everything at once**: who needs you, who is working and on what, what was interrupted
 - **Chat with any session**: read the whole conversation, send messages, interrupt it, or write to a closed one to reopen it
-- **Give it files**: drop them on a session, paste a screenshot, or use the paper clip. Claude gets a copy, kept in `~/.sessionherd/files` for 30 days. To have Claude change the file itself, write where it is instead
+- **Give it files**: drop them on a session, paste a screenshot, or use the paper clip. sherd looks for the file on your computer and tells Claude where it is, so nothing is stored twice. Only what it does not find, or what is no file yet, such as a screenshot, is kept as a copy in `~/.sessionherd/files` for 7 days
 - **Answer without looking for the tab**: allow or deny a command, choose an answer, approve a plan. The same prompt stays open in the terminal, and the first answer counts
 - **See and change the permission mode, model and effort** of one session or many, auto mode included
 - **See what changed**: the files a session has changed, line by line, without opening an editor
