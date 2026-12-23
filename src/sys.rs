@@ -19,7 +19,8 @@ mod imp {
             JobObjects::*,
             SystemInformation::GetTickCount,
             Threading::{
-                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, CREATE_BREAKAWAY_FROM_JOB,
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
             },
         },
         UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -131,6 +132,27 @@ mod imp {
     pub fn keep_output() {
         for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             unsafe { SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0) };
+        }
+    }
+
+    /// Starts a program that stays when the terminal is closed.
+    pub fn spawn_apart(command: &mut std::process::Command) -> io::Result<Child> {
+        use std::os::windows::process::CommandExt;
+        keep_output();
+        let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        // Some terminals end everything that was started in them, unless it may leave.
+        let free = command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn();
+        free.or_else(|_| command.creation_flags(flags).spawn())
+    }
+
+    /// Whoever started this program may be gone: what it prints from now on goes nowhere.
+    pub fn silence() {
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            unsafe {
+                let old = GetStdHandle(which);
+                SetStdHandle(which, std::ptr::null_mut());
+                CloseHandle(old);
+            }
         }
     }
 
@@ -313,6 +335,27 @@ mod imp {
 
     /// Children with pipes of their own replace ours here.
     pub fn keep_output() {}
+
+    /// Starts a program that stays when the terminal is closed.
+    pub fn spawn_apart(command: &mut std::process::Command) -> io::Result<Child> {
+        use std::os::unix::process::CommandExt;
+        let apart = || match unsafe { libc::setsid() } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        };
+        unsafe { command.pre_exec(apart) }.spawn()
+    }
+
+    /// Whoever started this program may be gone: what it prints from now on goes nowhere.
+    pub fn silence() {
+        unsafe {
+            let nowhere = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+            if nowhere >= 0 {
+                libc::dup2(nowhere, 1);
+                libc::dup2(nowhere, 2);
+            }
+        }
+    }
 
     /// Bytes that nobody can guess.
     pub fn random() -> io::Result<[u8; 32]> {

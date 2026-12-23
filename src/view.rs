@@ -7,6 +7,7 @@ use crate::{
     record::{Record, Status},
     repos,
     ui::{key_of, Action, App, Kind, Mode, Row, ACTIONS, HELP_ROWS},
+    update,
     wrapper::Command,
 };
 use crossterm::{
@@ -331,6 +332,11 @@ fn list(app: &App, width: usize) -> Page {
             )),
         );
     }
+    if let Some(newer) = &app.newer {
+        page.body.push(Line::default());
+        page.body
+            .push(Line::default().dim(format!("   sherd {newer} is available. To install it: sherd update")));
+    }
     if !known {
         page.body.push(Line::default());
         page.body.push(
@@ -518,6 +524,8 @@ fn help(app: &App, at: usize, width: usize) -> Page {
         "Inside any Claude Code session you can also just ask: /sherd move everything to opus",
         width,
     );
+    page.body.push(Line::default());
+    page.body.push(Line::default().dim(format!("   sherd {}. To update: sherd update", update::HERE)));
     page.keys = ["Enter: choose".into(), "↑↓: move   ←→: other pages   q: quit".into()];
     page
 }

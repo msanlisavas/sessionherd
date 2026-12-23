@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.1 - 2026-12-23
+
+- `sherd ui` no longer keeps its terminal busy: it goes on in the background and ends when you close the page
+- `sherd update` installs the newest version. The page shows its version, and says when there is a new one
+
 ## 0.3.0 - 2026-12-23
 
 - `sherd ui` is new from the ground up: an overview of all sessions, and a chat with each of them

@@ -34,7 +34,7 @@ fn exe_name() -> &'static str {
 }
 
 /// The copy that hooks and shell functions point to.
-fn installed() -> PathBuf {
+pub fn installed() -> PathBuf {
     paths::state().join("bin").join(exe_name())
 }
 

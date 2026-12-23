@@ -759,7 +759,7 @@ function Dialog() {
         : f.long ? html`<textarea name=${f.id} rows="10" class="field h-auto py-2 font-mono text-[.8rem]">${f.value}</textarea>`
         : html`<input name=${f.id} type=${f.secret ? 'password' : 'text'} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}</label>`)}
       <div class="flex justify-end gap-2 pt-2">${d.button && html`<button type="button" class="btn" data-first=${d.danger ? '' : null} onClick=${end}>Cancel</button>`}
-        <button class=${cx('btn btn-main', d.danger && 'border-bad! bg-bad! text-white!')} disabled=${busyNow}>${d.button || 'OK'}</button></div></form>`}
+        <button class=${cx('btn btn-main', d.danger && 'border-bad! bg-bad! text-white!')} disabled=${busyNow}>${busyNow && d.wait || d.button || 'OK'}</button></div></form>`}
   </dialog>`;
 }
 
@@ -825,6 +825,20 @@ async function away() {
   } });
 }
 
+const NEWS = 'https://github.com/msanlisavas/sessionherd/releases/tag/v';
+const updateNow = () => set({ dialog: { title: `Update to sherd ${state.update}?`, button: 'Update', wait: 'Updating...',
+  about: 'Your sessions keep running. This page closes, and the new version opens in a page of its own.',
+  run: async () => {
+    if (!await run({ do: 'update' }, true)) return false;
+    over = ['sherd was updated', 'The new version opens in a page of its own, and you can close this one. If none opens, type this in a terminal:'];
+    draw();
+  } } });
+
+/** The version, and a newer one if there is. */
+const Version = ({ c }) => html`<div class=${cx('text-xs text-dim', c)}>${state.update && html`<div class="mb-2 space-y-2 rounded-2xl border border-line bg-page p-3 text-sm text-ink"><p>sherd ${state.update} is available</p>
+  <div class="flex items-center gap-3"><button type="button" class="btn btn-main btn-sm" onClick=${updateNow}>Update</button><a class="text-xs text-dim underline underline-offset-2 hover:text-ink" href=${NEWS + state.update} target="_blank" rel="noopener noreferrer">What is new</a></div></div>`}
+  <a class="px-3 hover:text-ink" href=${NEWS + state.version} target="_blank" rel="noopener noreferrer">Version ${state.version}</a></div>`;
+
 /** Ctrl+K: goes anywhere and starts anything by typing. */
 function Palette() {
   const [text, setText] = useState('');
@@ -841,6 +855,7 @@ function Palette() {
     live1.length > 0 && { name: 'Ask first in all open sessions', icon: 'check', run: () => change(live1, 'mode', 'manual') },
     ...(live1.length ? state.models.filter(m => m !== 'other...').map(m => ({ name: `Use ${m} in all open sessions`, icon: 'check', run: () => change(live1, 'model', m) })) : []),
     live1.some(busy) && { name: 'Stop everything that works', icon: 'stop', run: () => stop(live1.filter(busy)) },
+    state.update && { name: `Update sherd to ${state.update}`, icon: 'up', run: updateNow },
     { name: state.away ? 'End away mode' : 'Start away mode', icon: 'moon', run: away },
   ].filter(Boolean);
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
@@ -961,7 +976,7 @@ function History() {
   return html`<${Page} title="History" about="Claude Code deletes old conversations. Choose how long to keep them.">
     ${!data ? html`<${Reading} />` : html`<div class="flex flex-wrap gap-2">${data.options.map(o => { const on = data.accounts.every(a => a.kept.days === o.days); return html`<button type="button" aria-pressed=${String(on)} class=${cx('btn', on && 'btn-main')} onClick=${() => keep(o)}>${o.name}</button>`; })}</div>
       ${data.accounts.map(({ name, kept }) => html`<section class="card mt-5 p-5">${data.accounts.length > 1 && html`<h2 class="mb-1 font-semibold">${kept.account}</h2>`}<p>Kept for <strong>${name}</strong> after you last used them${kept.undecided ? ', the default of Claude Code' : ''}. All of them take ${size(kept.bytes)}.</p>
-        ${kept.soon.length > 0 && html`<p class="mt-4 text-sm font-medium text-need">${many(kept.soon.length, 'conversation')} will be deleted within a week</p><ul class="mt-1 space-y-0.5 text-sm text-dim">${kept.soon.slice(0, 12).map(t => html`<li class="truncate">${t}</li>`)}${kept.soon.length > 12 && html`<li>and ${kept.soon.length - 12} more</li>`}</ul>`}</section>`)}`}<//>`;
+        ${kept.soon.length > 0 && html`<p class="mt-4 text-sm font-medium text-need">${many(kept.soon.length, 'conversation')} will be deleted within a week</p><ul class="mt-1 space-y-0.5 text-sm text-dim">${kept.soon.slice(0, 12).map(t => html`<li class="truncate">${t}</li>`)}${kept.soon.length > 12 && html`<li>and ${kept.soon.length - 12} more</li>`}</ul>`}</section>`)}`}<${Version} c="mt-8 md:hidden" /><//>`;
 }
 
 // ---- The frame ----
@@ -1003,7 +1018,7 @@ function App() {
       <button type="button" class="mb-2 flex h-9 items-center gap-2.5 rounded-xl border border-line bg-page px-3 text-sm text-dim hover:text-ink" onClick=${() => set({ palette: true })}><${Icon} name="search" /><span class="flex-1 text-left">Search</span><kbd class="font-sans text-xs">${navigator.platform.startsWith('Mac') ? '⌘K' : 'Ctrl K'}</kbd></button>
       <nav aria-label="Pages" class="space-y-0.5">${PAGES.map(p => link(p))}</nav><span class="flex-1" />
       <${Limits} />
-      <button type="button" class=${cx('flex h-9 items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', state.away ? 'bg-busy/10 font-medium text-busy' : 'text-dim')} onClick=${away}><${Icon} name="moon" />${state.away ? "I'm back" : 'Away mode'}</button></aside>
+      <button type="button" class=${cx('flex h-9 items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', state.away ? 'bg-busy/10 font-medium text-busy' : 'text-dim')} onClick=${away}><${Icon} name="moon" />${state.away ? "I'm back" : 'Away mode'}</button><${Version} c="mt-1" /></aside>
     <main class="flex min-w-0 flex-1 flex-col overflow-y-auto pb-14 md:pb-0" key=${ui.page}><${View} /></main>
     <nav aria-label="Pages" class=${cx('fixed inset-x-0 bottom-0 z-10 border-t border-line bg-page md:hidden', ui.page === 'chats' && ui.session ? 'flex' : 'flex')}>${PAGES.map(p => link(p, true))}</nav>
     <${Dialog} key=${ui.dialog?.title || 'body'} />${ui.palette && html`<${Palette} />`}
