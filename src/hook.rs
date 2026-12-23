@@ -1,6 +1,6 @@
 //! `sherd hook`: Claude Code runs it on session events. It never fails the session.
 use crate::{
-    accounts, claude, deputy, edits,
+    accounts, asks, claude, deputy, edits,
     paths::{now_ms, tail},
     record::{self, Record, Status},
 };
@@ -38,7 +38,7 @@ pub fn run() {
         return;
     };
     if ours && !record.deputy {
-        if let Some(answer) = deputy::on_event(&record, &event) {
+        if let Some(answer) = deputy::on_event(&record, &event).or_else(|| asks::wait(&record, &event)) {
             println!("{answer}");
         }
     }

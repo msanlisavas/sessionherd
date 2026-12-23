@@ -7,11 +7,11 @@ use crate::{
     wrapper::Command as Queued,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     env, fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::{self, sleep},
     time::{Duration, Instant},
@@ -373,6 +373,44 @@ fn herd_line(v: &Value, h: &Herd, now: u64) -> Vec<Part> {
     parts
 }
 
+fn limits_dir() -> PathBuf {
+    paths::state().join("limits")
+}
+
+/// Only the status line is told how much of the limits is used. The browser page shows it too.
+fn keep_limits(v: &Value) {
+    let limits = &v["rate_limits"];
+    if !limits.is_object() {
+        return;
+    }
+    let account = accounts::name_of(env::var("CLAUDE_CONFIG_DIR").ok().as_deref());
+    let account = account.unwrap_or_else(|| "default".into());
+    let path = limits_dir().join(format!("{account}.json"));
+    let new = json!({"account": account, "limits": limits});
+    let same = paths::read_json::<Value>(&path).is_some_and(|old| old["limits"] == new["limits"]);
+    if !same {
+        let _ = paths::write_json(&path, &new);
+    }
+}
+
+/// For each account what it has used of its limits, as far as they have not begun again.
+pub fn limits() -> Vec<Value> {
+    let now = now_ms() / 1000;
+    let mut all: Vec<Value> = fs::read_dir(limits_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| paths::read_json::<Value>(&e.path()))
+        .collect();
+    for one in &mut all {
+        if let Some(limits) = one["limits"].as_object_mut() {
+            limits.retain(|_, l| l["resets_at"].as_f64().is_some_and(|at| at as u64 > now));
+        }
+    }
+    all.sort_by_key(|one| (one["account"] != "default", one["account"].to_string()));
+    all
+}
+
 pub fn run() {
     let mut input = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut input);
@@ -380,6 +418,7 @@ pub fn run() {
     let columns = env::var("COLUMNS").ok().and_then(|c| c.parse::<usize>().ok()).unwrap_or(100);
     // Claude Code needs four columns itself.
     let width = columns.saturating_sub(4).max(20);
+    keep_limits(&v);
     let color = env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let cwd = v.pointer("/workspace/current_dir").and_then(Value::as_str).unwrap_or(".");
     let (git, herd) = thread::scope(|s| {

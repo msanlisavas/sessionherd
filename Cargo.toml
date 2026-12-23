@@ -1,6 +1,6 @@
 [package]
 name = "sessionherd"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Session manager for Claude Code: restore every session after a reboot, see which ones need you, switch models in bulk, and let a deputy answer while you are away."

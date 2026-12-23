@@ -1247,3 +1247,103 @@ fn the_page_never_tells_a_key() {
     assert!(page.ask("GET /data?history", Value::Null)["options"].is_array());
     assert!(page.ask("GET /data?usage", Value::Null).is_array());
 }
+
+/// A permission prompt as Claude Code reports it. Its hook stays open until somebody answers.
+fn permit(w: &World, fake: &str, tool: &str, input: Value) {
+    let always = json!([{"type": "addRules", "rules": [{"toolName": tool}], "behavior": "allow"}]);
+    let event = json!({"tool_name": tool, "tool_input": input, "permission_suggestions": always});
+    w.tell(fake, &format!("permit {event}"));
+}
+
+/// The open prompt of the only session, once the page would show it.
+fn open_ask(w: &World) -> Value {
+    let dir = w.root.join("state").join("asks");
+    let find =
+        || fs::read_dir(&dir).ok()?.flatten().find(|e| e.path().extension().is_some_and(|x| x == "json"));
+    until("the prompt", || {
+        find().is_some_and(|e| fs::read_to_string(e.path()).is_ok_and(|t| t.trim_end().ends_with('}')))
+    });
+    serde_json::from_str(&fs::read_to_string(find().unwrap().path()).unwrap()).unwrap()
+}
+
+#[test]
+fn prompts_are_answered_from_the_page() {
+    let mut w = World::new("page-asks");
+    w.start("a", &["run"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt Build it");
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+
+    permit(&w, "a", "Bash", json!({"command": "make"}));
+    let id = open_ask(&w)["id"].clone();
+    until("the session waits", || w.session()["status"] == "waiting");
+    page.run(json!({"do": "answer", "id": id, "allow": true, "always": true, "mode": "auto"}));
+    until("the answer", || w.log("a").contains("hook PermissionRequest"));
+    let log = w.log("a");
+    assert!(log.contains(r#""behavior":"allow","updatedInput":{"command":"make"}"#), "{log}");
+    assert!(
+        log.contains(r#""type":"addRules""#)
+            && log.contains(r#"{"type":"setMode","mode":"auto","destination":"session"}"#)
+    );
+    assert_eq!(w.session()["status"], "working");
+    let late = page.ask("POST /do", json!({"do": "answer", "id": id, "allow": true}));
+    assert!(late["error"].as_str().unwrap().contains("already"));
+
+    let input = json!({"questions": [{"question": "Tea?", "options": [{"label": "Yes"}]}]});
+    permit(&w, "a", "AskUserQuestion", input);
+    let id = open_ask(&w)["id"].clone();
+    let empty = page.ask("POST /do", json!({"do": "answer", "id": id, "allow": true}));
+    assert!(empty["error"].as_str().unwrap().contains("Tea?"), "{empty}");
+    page.run(json!({"do": "answer", "id": id, "allow": true, "answers": {"Tea?": "Yes"}}));
+    until("the choice", || w.log("a").contains(r#""answers":{"Tea?":"Yes"}"#));
+
+    // Whoever goes on in the terminal has answered it there.
+    permit(&w, "a", "Bash", json!({"command": "ls"}));
+    open_ask(&w);
+    sleep(Duration::from_millis(2200));
+    w.tell("a", "stop Done.");
+    until("the hook to end", || fs::read_dir(w.root.join("state").join("asks")).unwrap().count() == 0);
+    assert!(!w.log("a").contains(r#"{"command":"ls"}"#));
+}
+
+#[test]
+fn the_page_steers_sessions() {
+    let mut w = World::new("page-steer");
+    w.start("a", &["run", "--permission-mode", "plan"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt Build it");
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let tab = w.session()["tab"].clone();
+
+    let wrong = page.ask("POST /do", json!({"do": "send", "tabs": [tab], "mode": "yolo"}));
+    assert!(wrong["error"].as_str().unwrap().contains("yolo"));
+
+    // A message for later can be taken back, or sent at once.
+    page.run(json!({"do": "send", "tabs": [tab], "message": "Not this", "now": true}));
+    page.run(json!({"do": "unsend", "tab": tab}));
+    page.run(json!({"do": "send", "tabs": [tab], "message": "And test it", "mode": "auto", "now": true}));
+    sleep(Duration::from_millis(700));
+    assert_eq!(w.launches("a").len(), 1, "it is still working");
+    page.run(json!({"do": "send", "tabs": [tab], "stop": true, "now": true}));
+    w.ready("a", 2);
+    let args = w.launches("a")[1].clone();
+    assert!(has(&args, ["--permission-mode", "auto"]) && has(&args, ["--", "And test it"]), "{args:?}");
+    assert!(!w.log("a").contains("Not this"));
+
+    // What was said, from the file Claude Code keeps.
+    let id = w.session()["session_id"].as_str().unwrap().to_string();
+    conversation(&w, &id, &[json!({"type": "user", "message": {"content": "Build it"}})]);
+    let chat = page.ask(&format!("GET /data?chat={}", tab.as_str().unwrap()), Value::Null);
+    assert_eq!(chat["items"][1]["text"], "Build it", "{chat}");
+    for other in ["../../x", "deadbeef", ""] {
+        let chat = page.ask(&format!("GET /data?chat={other}"), Value::Null);
+        assert_eq!(chat["items"], json!([]), "{other}");
+    }
+
+    page.run(json!({"do": "close", "tabs": [tab]}));
+    until("the session to close", || w.sessions().iter().all(|s| s["state"] != "running"));
+}

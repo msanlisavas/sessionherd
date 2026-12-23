@@ -55,6 +55,8 @@ pub struct Record {
     pub crons: usize,
     pub wrapper_pid: u32,
     pub wrapper_start: u64,
+    /// The version of the sherd that runs the tab. Nothing before 0.3.0.
+    pub wrapper_version: String,
     pub claude_pid: u32,
     /// The user left the session from its prompt.
     pub ended: bool,

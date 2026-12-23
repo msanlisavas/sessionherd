@@ -1,5 +1,5 @@
 //! `sherd install`, `uninstall` and `doctor`. Everything install adds, uninstall removes, and nothing else.
-use crate::{accounts, claude, cmd, deputy, paths, record, statusline, vault};
+use crate::{accounts, asks, claude, cmd, deputy, paths, record, statusline, vault};
 use serde_json::{json, Value};
 use std::{
     env, fs, io,
@@ -18,7 +18,7 @@ const EVENTS: &[(&str, Option<&str>, u64)] = &[
     ("UserPromptSubmit", None, 10),
     ("PreToolUse", Some("AskUserQuestion"), deputy::HOLD_SECS + 30),
     ("PostToolUse", Some("Edit|Write|NotebookEdit"), 10),
-    ("PermissionRequest", None, deputy::HOLD_SECS + 30),
+    ("PermissionRequest", None, asks::WAIT_SECS + deputy::HOLD_SECS + 60),
     ("Stop", None, 10),
     ("StopFailure", None, 10),
     ("PostModelSwitch", None, 10),

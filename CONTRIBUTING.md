@@ -58,7 +58,9 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/view.rs` | What the screen looks like |
 | `src/pages.rs` | The pages for usage, accounts, keys and history: what is on them and what Enter does |
 | `src/jobs.rs` | What can be changed from the screen and from the browser page |
-| `src/web.rs`, `src/web/` | `sherd ui`: a small server and its page, without a framework or a build step |
+| `src/web.rs`, `src/web/` | `sherd ui`: a small server and its page, see below |
+| `src/asks.rs` | Permission prompts and questions that wait for an answer from the page |
+| `src/chat.rs` | Reads conversations for the page |
 | `src/deputy.rs`, `src/mcp.rs` | Away mode, report, MCP tools for the deputy |
 | `src/install.rs` | Settings hooks, shell functions, login start, uninstall, doctor |
 | `src/claude.rs` | Finding claude, its live status files, reading conversations |
@@ -74,6 +76,17 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/edits.rs` | Two sessions that change the same file |
 | `src/statusline.rs` | The two lines under the prompt |
 | `src/notify.rs` | Desktop notifications |
+
+## The page
+
+`src/web/app.js` runs as it is, with Preact and htm from `preact.js`. Nothing is loaded from the internet. The styles are Tailwind classes. After using a new one, build `app.css` again and commit it:
+
+```sh
+npm install --no-save tailwindcss@4 @tailwindcss/cli@4
+npx @tailwindcss/cli -i src/web/style.css -o src/web/app.css --minify
+```
+
+`cargo build` needs neither Node nor Tailwind.
 
 ## Pull requests
 

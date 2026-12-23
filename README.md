@@ -11,9 +11,15 @@ One small binary (`sherd`, about 1 MB). No background service, no telemetry, no 
 
 ## With buttons, if you prefer
 
-`sherd ui` opens the same as a page in your browser: answer sessions, change models, reopen what was interrupted, start new ones, and look after usage, accounts and keys.
+`sherd ui` opens a page in your browser with all your sessions on it.
 
-![The page shows one piece of tile for each session, red for those that wait for you. The question of one session is open next to the list, with a box to answer it and buttons for model and effort.](docs/ui.png)
+- **See everything at once**: who needs you, who is working and on what, what was interrupted
+- **Chat with any session**: read the whole conversation, send messages, interrupt it, or write to a closed one to reopen it
+- **Answer without looking for the tab**: allow or deny a command, choose an answer, approve a plan. The same prompt stays open in the terminal, and the first answer counts
+- **Change the permission mode, model and effort** of one session or many, auto mode included
+- **`Ctrl+K`** goes to any session and does most of this from the keyboard
+
+![Cards for five sessions. One asks whether it may run a command and has buttons to allow or deny it, one asks a question with two answers to choose from, the others can be replied to. Below each are its permission mode, model and effort.](docs/ui.png)
 
 There is no app to install and nothing stays in the background. The page is part of the same small program, needs no internet connection, and `sherd` ends it when you close the page. Your sessions stay in their terminal tabs.
 
@@ -65,6 +71,7 @@ The first line is this session: model, context used, git, pull request, folder a
 | Tell several sessions the same thing | `sherd send "Commit what you have"` |
 | See what every session is doing | `sherd` or `sherd status` |
 | Do all of this with buttons, in the browser | `sherd ui` |
+| Let all sessions go on by themselves | `sherd mode auto` |
 | Have questions answered while you are away | `sherd away`, then `sherd back` |
 | See which sessions used your limit, and why | `sherd usage`, or `--week` |
 | Use another Claude account in some projects | `sherd account`, see [Accounts](#two-accounts) |
@@ -106,7 +113,7 @@ To update, install the new version the same way and run `sherd install` again. `
 
 ## Changing many sessions at once
 
-`sherd model`, `effort`, `restart` and `send` stop Claude Code and start it again **in the same tab with the same conversation**. This takes a second or two per session.
+`sherd model`, `effort`, `mode`, `restart` and `send` stop Claude Code and start it again **in the same tab with the same conversation**. This takes a second or two per session.
 
 - **Idle** sessions change right away.
 - **Working** sessions are queued. They change once they are idle and you have not typed for two minutes. `sherd apply` skips that wait.

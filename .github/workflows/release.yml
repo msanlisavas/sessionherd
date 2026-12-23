@@ -25,10 +25,10 @@ jobs:
       - run: |
           mkdir dist
           if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/$TARGET/release/sherd.exe" README.md LICENSE dist/
+            cp "target/$TARGET/release/sherd.exe" README.md LICENSE THIRD-PARTY.md dist/
             (cd dist && 7z a "../sherd-$TARGET.zip" .)
           else
-            cp "target/$TARGET/release/sherd" README.md LICENSE dist/
+            cp "target/$TARGET/release/sherd" README.md LICENSE THIRD-PARTY.md dist/
             tar -C dist -czf "sherd-$TARGET.tar.gz" .
           fi
       - uses: actions/upload-artifact@v7

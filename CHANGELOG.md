@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.0 - 2026-12-23
+
+- `sherd ui` is new from the ground up: an overview of all sessions, and a chat with each of them
+- Permission prompts, questions and plans can be answered on the page, while they stay open in the terminal too
+- Permission modes, auto mode included, for one session or many: on the page, or with `sherd mode`
+- On the page: interrupt and close sessions, write to closed ones, take back a message that was not sent yet, start a session with its first message, away mode, and how much of your limits is left
+
+Run `sherd install` after updating, so that prompts can be answered on the page. Sessions that are open during the update have to be closed and reopened once before their permission mode can be changed or they can be interrupted.
+
 ## 0.2.0 - 2026-12-23
 
 - `sherd key`: commands use API keys, `.env` values and SSH passphrases that Claude asks for by name and does not see

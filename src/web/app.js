@@ -1,56 +1,63 @@
 // Everything that comes from sessions is put in as text, never as HTML.
+import { html, render, useState, useEffect, useLayoutEffect, useRef, useMemo } from './preact.js';
 
-const $ = id => document.getElementById(id);
-const PAGES = { sessions: 'Sessions', usage: 'Usage', accounts: 'Accounts', keys: 'Keys', history: 'History' };
+// ---- State ----
+
 let token = '';
 let state = null;
-let page = 'sessions';
-let picked = new Set();
-let pickedOnce = false;
-let sheet = false;
-let week = false;
+let over = null;
+let draw = () => {};
+const ui = {
+  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false,
+};
+const set = change => { Object.assign(ui, change); draw(); };
+/** Text that was typed but not sent, by conversation. */
 const drafts = new Map();
-const cache = {};
+/** What was sent and is not in the conversation yet. */
+const sent = new Map();
+const chats = new Map();
 
-/** h('p.quiet', {onclick}, 'text', child) */
-function h(what, props, ...children) {
-  const [tag, ...classes] = what.split('.');
-  const el = document.createElement(tag || 'div');
-  if (classes.length) el.className = classes.join(' ');
-  if (props instanceof Node || typeof props !== 'object' || props === null || Array.isArray(props)) children.unshift(props);
-  else for (const [name, value] of Object.entries(props)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (name.startsWith('on')) el.addEventListener(name.slice(2), value);
-    else if (name in el && !name.includes('-')) el[name] = value;
-    else el.setAttribute(name, value === true ? 'true' : value);
-  }
-  el.append(...children.flat(3).filter(c => c !== undefined && c !== null && c !== false && c !== ''));
-  return el;
-}
+const PAGES = [
+  ['overview', 'Overview', 'grid'], ['chats', 'Chats', 'chat'], ['usage', 'Usage', 'gauge'],
+  ['accounts', 'Accounts', 'users'], ['keys', 'Keys', 'key'], ['history', 'History', 'history'],
+];
+const MODES = {
+  manual: ['Ask first', 'Asks before it edits files or runs commands'],
+  acceptEdits: ['Accept edits', 'Edits files without asking, asks for commands'],
+  plan: ['Plan', 'Reads and plans, changes nothing'],
+  auto: ['Auto', 'Goes on by itself, and risky steps are checked first'],
+  bypassPermissions: ['Skip all checks', 'Never asks. Only where nothing can break'],
+};
+const modeName = m => MODES[m]?.[0] || m || 'Mode';
 
 const many = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
-
-const size = bytes => bytes < 1e9 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+const size = b => b < 1e9 ? `${Math.ceil(b / 1e6)} MB` : `${(b / 1e9).toFixed(1)} GB`;
+const amount = n => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+const cx = (...all) => all.filter(Boolean).join(' ');
 
 function ago(at) {
+  if (!at) return '';
   const s = Math.max(0, (Date.now() - at) / 1000);
-  if (!at || s < 60) return at ? 'now' : '';
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h`;
-  return many(Math.floor(s / 86400), 'day');
+  if (s < 60) return 'now';
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
 }
 
-let noteTimer;
-function note(text, bad) {
-  const el = $('note');
-  el.textContent = text;
-  el.className = bad ? 'bad' : '';
-  el.hidden = false;
-  clearTimeout(noteTimer);
-  noteTimer = setTimeout(() => { el.hidden = true; }, bad ? 12000 : 7000);
-  // A dialog covers everything outside of it.
-  (($('dialog').open && $('dialog')) || document.body).append(el);
+function until(at) {
+  const m = Math.max(1, Math.round((at * 1000 - Date.now()) / 60000));
+  if (m < 60) return `${m} min`;
+  if (m < 48 * 60) return `${Math.floor(m / 60)} h ${m % 60} min`;
+  return many(Math.round(m / 1440), 'day');
 }
+
+const live = s => s.group === 'needs' || s.group === 'open';
+const shut = s => s.group === 'cut' || s.group === 'closed';
+const busy = s => live(s) && s.group !== 'needs' && (s.status === 'working' || s.status === 'background');
+const kindOf = s => s.group === 'needs' ? 'needs' : busy(s) ? 'busy' : live(s) ? 'idle' : s.group;
+const keyOf = s => s.session || s.tab;
+const nameOf = s => s.title || s.folder;
+const current = () => state?.sessions.find(s => keyOf(s) === ui.session);
 
 // ---- Talking to sherd ----
 
@@ -62,17 +69,24 @@ async function read(what) {
   return answer.json();
 }
 
-/** Does something and says what happened. True if it worked. */
-async function run(job) {
+let notes = 0;
+function note(text, bad) {
+  const one = { id: ++notes, text, bad };
+  set({ notes: [...ui.notes.slice(-2), one] });
+  setTimeout(() => set({ notes: ui.notes.filter(n => n !== one) }), bad ? 10000 : 4500);
+}
+
+/** Does something and says what happened. The answer if it worked, or null. */
+async function run(job, quiet) {
   let result;
   try {
     result = await (await ask('/do', { method: 'POST', body: JSON.stringify(job) })).json();
   } catch {
     result = { error: 'sherd does not answer. It may have been closed in its terminal.' };
   }
-  note(result.error || result.note, !!result.error);
-  if (page !== 'sessions') load(page);
-  return !result.error;
+  if (result.error) note(result.error[0].toUpperCase() + result.error.slice(1), true);
+  else if (!quiet && result.note) note(result.note);
+  return result.error ? null : result.note || ' ';
 }
 
 async function listen() {
@@ -90,416 +104,938 @@ async function listen() {
         rest = lines.pop();
         const last = lines.filter(Boolean).pop();
         failed = 0;
-        if (last) { state = JSON.parse(last); arrived(); }
+        if (last) arrived(JSON.parse(last));
       }
     } catch { /* tried again below */ }
     failed++;
     await new Promise(done => setTimeout(done, 700));
   }
-  ended('sherd has ended', 'Your sessions keep running. To open this page again, type this in a terminal:');
+  over = ['sherd has ended', 'Your sessions keep running. To open this page again, type this in a terminal:'];
+  draw();
 }
 
-function ended(title, text) {
-  $('nav').hidden = true;
-  if ($('dialog').open) $('dialog').close();
-  $('main').replaceChildren(h('h2', title), h('p.text', text), h('p', h('code', 'sherd ui')));
-}
+/** A session that is being started here, so that the page can go to it. */
+let expected = null;
 
-// ---- Sessions ----
-
-const sessions = group => state.sessions.filter(s => s.group === group);
-const kind = s => s.group === 'needs' ? 'needs' : s.group === 'cut' ? 'cut' : ['working', 'background'].includes(s.status) ? 'working' : '';
-
-function arrived() {
-  const known = new Set(state.sessions.map(s => s.tab));
-  for (const tab of picked) if (!known.has(tab)) picked.delete(tab);
-  if (!pickedOnce && state.sessions.length) {
-    // Begin with what needs the person.
-    pickedOnce = true;
-    const first = sessions('needs')[0] || sessions('cut')[0] || sessions('open')[0];
-    if (first) picked.add(first.tab);
+function arrived(now) {
+  const before = state;
+  state = now;
+  const tabs = new Set(now.sessions.map(s => s.tab));
+  for (const tab of ui.picked) if (!tabs.has(tab)) ui.picked.delete(tab);
+  if (expected) {
+    const s = now.sessions.find(s => live(s) && !expected.known.has(keyOf(s)));
+    if (s) { ui.session = keyOf(s); ui.page = 'chats'; expected = null; }
+    else if (Date.now() > expected.end) expected = null;
   }
-  const needs = sessions('needs').length;
+  // /clear and /resume give a tab another conversation: stay with the tab.
+  if (ui.session && !now.sessions.some(s => keyOf(s) === ui.session)) {
+    const tab = before?.sessions.find(s => keyOf(s) === ui.session)?.tab;
+    const same = tab && now.sessions.find(s => s.tab === tab);
+    if (same) ui.session = keyOf(same);
+  }
+  const needs = now.sessions.filter(s => s.group === 'needs').length;
   document.title = needs ? `(${needs}) sherd` : 'sherd';
-  if (page === 'sessions') showSessions();
+  draw();
 }
 
-function pick(tab, more) {
-  if (more) picked.has(tab) ? picked.delete(tab) : picked.add(tab);
-  else { picked = new Set([tab]); sheet = true; }
-  showSessions();
+const openChat = s => { set({ page: 'chats', session: keyOf(s), palette: false }); };
+
+async function send(list, text, more = {}) {
+  const [up, down] = [list.filter(live), list.filter(shut)];
+  for (const s of list) {
+    const all = sent.get(keyOf(s)) || [];
+    if (text) sent.set(keyOf(s), [...all, { text, at: Date.now() }]);
+  }
+  draw();
+  const results = [
+    up.length && await run({ do: 'send', tabs: up.map(s => s.tab), message: text, now: true, ...more }, true),
+    down.length && await run({ do: 'open', tabs: down.map(s => s.tab), carryOn: false, message: text }, true),
+  ];
+  const good = results.every(r => r !== null);
+  if (!good || /skipped/.test(results[0] || '')) {
+    for (const s of list) sent.delete(keyOf(s));
+    if (good) note(results[0], true);
+    draw();
+    return false;
+  }
+  if (list.length > 1) note(`Sent to ${many(list.length, 'session')}`);
+  return true;
 }
 
-/** The same number between 0 and 1 for the same text. */
-function chance(text) {
-  let n = 2166136261;
-  for (const c of text) n = Math.imul(n ^ c.charCodeAt(0), 16777619);
-  n = Math.imul(n ^ (n >>> 15), 2246822507);
-  return ((n ^ (n >>> 13)) >>> 0) / 4294967296;
+/** Changes the mode, model or effort. */
+function change(list, field, value) {
+  const names = { mode: modeName(value), model: value, effort: `${value} effort` };
+  const go = async () => {
+    // A session that waits for an answer cannot be restarted.
+    const free = list.filter(s => live(s) && !s.waiting);
+    if (!free.length) return note('Answer the open question first, then change this', true);
+    if (await run({ do: 'send', tabs: free.map(s => s.tab), [field]: value, now: true }, true)) {
+      const later = free.filter(busy).length;
+      note(`${free.length > 1 ? many(free.length, 'session') : nameOf(free[0])}: ${names[field]}${later ? ', once Claude is done' : ''}`);
+    }
+  };
+  if (value === 'bypassPermissions') {
+    return sure('Skip all checks?', 'Claude will run any command and change any file without asking. Auto mode also goes on by itself, but stops at risky steps.', 'Skip all checks', go);
+  }
+  return go();
 }
 
-/** The sessions as pieces of a tile. Neighbours share the line they broke along. */
-function tile() {
-  const all = [...sessions('needs'), ...sessions('open'), ...sessions('cut')];
-  if (!all.length) return null;
-  const edge = i => i === 0 || i === all.length ? [0, 0, 0, 50]
-    : ['a', 'b', 'c'].map(x => Math.round(chance(all[i].tab + x) * 24)).concat(30 + Math.round(chance(all[i].tab) * 40));
-  const pieces = all.map((s, i) => {
-    const [a, b, c, y] = edge(i);
-    const [d, e, f, z] = edge(i + 1);
-    const right = i === all.length - 1 ? () => '100%' : x => `calc(100% - 24px + ${x}px)`;
-    const el = h('button.piece', {
-      type: 'button', title: `${s.folder}: ${s.title}`, 'data-id': 'piece ' + s.tab,
-      'aria-pressed': String(picked.has(s.tab)), onclick: () => pick(s.tab),
-      'aria-label': `${s.folder}, ${s.text}`,
-    }, h('span.cut-text', all.length > 16 ? '' : s.folder));
-    if (kind(s)) el.classList.add(kind(s));
-    el.style.clipPath = `polygon(${a}px 0, ${right(d)} 0, ${right(e)} ${z}%, ${right(f)} 100%, ${c}px 100%, ${b}px ${y}%)`;
-    return el;
-  });
-  return h('.tile', { role: 'group', 'aria-label': 'Open and interrupted sessions' }, pieces);
+const stop = list => run({ do: 'send', tabs: list.map(s => s.tab), stop: true, now: true }, true)
+  .then(ok => ok && note('Stopped'));
+
+function close(list) {
+  const working = list.filter(busy).length;
+  const go = () => run({ do: 'close', tabs: list.map(s => s.tab) });
+  if (!working) return go();
+  sure(`Close ${list.length > 1 ? many(list.length, 'session') : nameOf(list[0])}?`,
+    'Claude is still working. It stops now, and the conversation is kept.', 'Close', go);
 }
+
+const reopen = (list, carryOn) => {
+  if (list.length === 1) expect();
+  return run({ do: 'open', tabs: list.map(s => s.tab), carryOn });
+};
+const expect = () => { expected = { known: new Set(state.sessions.filter(live).map(keyOf)), end: Date.now() + 25000 }; };
+
+// ---- Small parts ----
+
+const ICONS = {
+  grid: ['M3 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM14 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM14 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM3 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'],
+  chat: ['M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z'],
+  gauge: ['m12 14 4-4', 'M3.34 19a10 10 0 1 1 17.32 0'],
+  users: ['M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2', 'M16 3.128a4 4 0 0 1 0 7.744', 'M22 21v-2a4 4 0 0 0-3-3.87', 'M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8'],
+  key: ['M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z', 'M16.5 7.5h.01'],
+  history: ['M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8', 'M3 3v5h5', 'M12 7v5l4 2'],
+  plus: ['M5 12h14', 'M12 5v14'],
+  search: ['m21 21-4.34-4.34', 'M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16'],
+  up: ['m5 12 7-7 7 7', 'M12 19V5'],
+  stop: ['M7 7h10v10H7z'],
+  x: ['M18 6 6 18', 'm6 6 12 12'],
+  check: ['M20 6 9 17l-5-5'],
+  down: ['m6 9 6 6 6-6'],
+  right: ['m9 18 6-6-6-6'],
+  back: ['m15 18-6-6 6-6'],
+  more: ['M12 12h.01', 'M19 12h.01', 'M5 12h.01'],
+  moon: ['M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401'],
+  folder: ['M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'],
+};
+const Icon = ({ name, c = 'size-4' }) => html`<svg class=${cx('shrink-0', c)} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+  stroke-width=${name === 'more' ? 3 : 1.8} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name].map(d => html`<path d=${d} />`)}</svg>`;
+
+const DOTS = { needs: 'bg-need', busy: 'bg-busy animate-pulse', idle: 'bg-good', cut: 'border-2 border-need', closed: 'border-2 border-line', outside: 'border-2 border-dim' };
+const Dot = ({ s }) => html`<span class=${cx('inline-block size-2 shrink-0 rounded-full', DOTS[kindOf(s)])} />`;
+
+const statusText = s => ({
+  needs: s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
+  busy: s.status === 'background' ? 'A command runs in the background' : 'Working',
+  idle: 'Ready', cut: s.unfinished ? 'Interrupted before it finished' : 'Interrupted', closed: 'Closed', outside: 'Started without sherd',
+})[kindOf(s)];
+
+/** What a session does or said last. */
+function glance(s) {
+  const now = busy(s) && s.doing;
+  if (now) return now.kind === 'tool' ? toolTitle(now.name, now.input).filter(Boolean).join(' ') : now.kind === 'you' ? `You: ${now.text}` : now.text;
+  return (s.message || '').trim();
+}
+
+/** A button that opens a list. `items`: {name, about, on, run, bad} or null for a line. */
+function Menu({ label, title, items, c = 'pick', up = true, right }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef();
+  useEffect(() => {
+    if (!open) return;
+    const away = e => { if (!box.current?.contains(e.target)) setOpen(false); };
+    document.addEventListener('pointerdown', away);
+    (box.current.querySelector('[role^=menuitem][aria-checked=true]') || box.current.querySelector('[role^=menuitem]'))?.focus();
+    return () => document.removeEventListener('pointerdown', away);
+  }, [open]);
+  const keys = e => {
+    if (!open) return;
+    if (e.key === 'Escape') { e.stopPropagation(); setOpen(false); box.current.firstElementChild.focus(); }
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const all = [...box.current.querySelectorAll('[role^=menuitem]')];
+    all[(all.indexOf(document.activeElement) + step + all.length) % all.length]?.focus();
+  };
+  return html`<div class="relative" ref=${box} onKeyDown=${keys} onClick=${e => e.stopPropagation()}>
+    <button type="button" class=${c} title=${title} aria-label=${title} aria-haspopup="menu" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>${label}</button>
+    ${open && html`<div role="menu" class=${cx('absolute z-30 max-h-80 w-64 overflow-y-auto rounded-2xl border border-line bg-page p-1.5 shadow-xl', up ? 'bottom-full mb-1.5' : 'top-full mt-1.5', right ? 'right-0' : 'left-0')}>
+      ${items.filter(i => i !== false && i !== undefined).map(i => i === null ? html`<div class="my-1 border-t border-line" />` : html`
+        <button type="button" role=${i.on === undefined ? 'menuitem' : 'menuitemradio'} aria-checked=${i.on === undefined ? null : String(!!i.on)}
+          class="flex w-full items-start gap-2 rounded-xl px-2.5 py-1.5 text-left text-sm hover:bg-soft focus:bg-soft focus:outline-none"
+          onClick=${() => { setOpen(false); i.run(); }}>
+          <span class=${cx('min-w-0 flex-1', i.bad && 'text-bad')}><span class="block">${i.name}</span>${i.about && html`<span class="block text-xs text-dim">${i.about}</span>`}</span>
+          ${i.on && html`<${Icon} name="check" c="mt-0.5 size-4" />`}
+        </button>`)}
+    </div>`}
+  </div>`;
+}
+
+const same = (list, field) => list.length && list.every(s => s[field] === list[0][field]) ? list[0][field] : null;
+const shortModel = m => state.models.find(o => m?.includes(o)) || m?.replace(/^claude-/, '') || 'Model';
+
+/** Mode, model and effort of these sessions. */
+function Settings({ list, up, use }) {
+  const pick = use || ((field, value) => change(list, field, value));
+  const [mode, model, effort] = ['mode', 'model', 'effort'].map(f => same(list, f));
+  const other = () => prompt('Which model?', 'Name of the model', 'Use it', v => pick('model', v));
+  const arrow = html`<${Icon} name="down" c="size-3.5 opacity-60" />`;
+  return html`
+    <${Menu} up=${up} title="Permission mode" c=${cx('pick', mode === 'auto' && 'text-busy', mode === 'bypassPermissions' && 'text-bad')} label=${html`<span class="truncate">${modeName(mode)}</span>${arrow}`}
+      items=${Object.entries(MODES).map(([id, [name, about]]) => ({ name, about, on: mode === id, run: () => pick('mode', id) }))} />
+    <${Menu} up=${up} title="Model" label=${html`<span class="truncate capitalize">${shortModel(model)}</span>${arrow}`}
+      items=${state.models.map(m => m === 'other...' ? { name: 'Another model...', run: other } : { name: m[0].toUpperCase() + m.slice(1), on: !!model?.includes(m), run: () => pick('model', m) })} />
+    <${Menu} up=${up} title="Effort" label=${html`<span class="truncate capitalize">${effort || 'Effort'}</span>${arrow}`}
+      items=${state.efforts.map(e => ({ name: e[0].toUpperCase() + e.slice(1), on: effort === e, run: () => pick('effort', e) }))} />`;
+}
+
+/** Grows with its text. Enter sends, Shift+Enter begins a line. */
+function Box({ value, onInput, onSend, placeholder, label, focus, rows = 1, id }) {
+  const el = useRef();
+  useLayoutEffect(() => { el.current.style.height = 'auto'; el.current.style.height = `${Math.min(el.current.scrollHeight, 260)}px`; }, [value]);
+  useEffect(() => { if (focus && matchMedia('(min-width: 768px)').matches) el.current.focus(); }, [focus]);
+  return html`<textarea ref=${el} id=${id} rows=${rows} value=${value} placeholder=${placeholder} aria-label=${label || placeholder}
+    class="block w-full resize-none bg-transparent leading-relaxed placeholder:text-dim" onInput=${e => onInput(e.target.value)}
+    onKeyDown=${e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onSend(); } }} />`;
+}
+
+// ---- Text of Claude ----
+
+/** Bold, code and links inside a line. */
+function inline(text) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>)\]]*[^\s<>)\].,;:!?])/g)) {
+    out.push(text.slice(last, m.index));
+    if (m[1]) out.push(html`<code>${m[1]}</code>`);
+    else if (m[2]) out.push(html`<strong>${inline(m[2])}</strong>`);
+    else out.push(html`<a href=${m[4] || m[5]} target="_blank" rel="noopener noreferrer">${m[3] || m[5]}</a>`);
+    last = m.index + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}
+
+function Markdown({ text }) {
+  const parts = useMemo(() => {
+    const lines = text.split('\n');
+    const out = [];
+    let i = 0;
+    const take = test => { const from = i; while (i < lines.length && test(lines[i])) i++; return lines.slice(from, i); };
+    const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+    while (i < lines.length) {
+      const line = lines[i];
+      const fence = line.match(/^\s*(```+|~~~+)/);
+      if (fence) {
+        i++;
+        const code = take(l => !l.trim().startsWith(fence[1]));
+        i++;
+        out.push(html`<pre><code>${code.join('\n')}</code></pre>`);
+      } else if (!line.trim()) i++;
+      else if (/^#{1,6} /.test(line)) { out.push(html`<h3>${inline(line.replace(/^#+ /, ''))}</h3>`); i++; }
+      else if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { out.push(html`<hr class="border-line" />`); i++; }
+      else if (/^\s*>/.test(line)) out.push(html`<blockquote>${take(l => /^\s*>/.test(l)).map(l => html`<div>${inline(l.replace(/^\s*> ?/, ''))}</div>`)}</blockquote>`);
+      else if (line.includes('|') && /^[\s|:-]+$/.test(lines[i + 1] || '') && lines[i + 1].includes('-')) {
+        const [top, , ...rows] = take(l => l.includes('|'));
+        out.push(html`<table><thead><tr>${cells(top).map(c => html`<th>${c}</th>`)}</tr></thead><tbody>${rows.map(r => html`<tr>${cells(r).map(c => html`<td>${c}</td>`)}</tr>`)}</tbody></table>`);
+      } else if (/^\s*([-*+]|\d+[.)]) /.test(line)) {
+        const first = line.match(/^\s*(\d+)?/)[1];
+        const items = take(l => /^\s*([-*+]|\d+[.)]) /.test(l) || /^\s{2,}\S/.test(l)).reduce((all, l) => {
+          const m = l.match(/^(\s*)(?:[-*+]|\d+[.)]) (.*)/);
+          if (m) all.push([m[1].length, m[2]]); else all[all.length - 1][1] += ' ' + l.trim();
+          return all;
+        }, []);
+        const list = items.map(([deep, t]) => html`<li class=${deep > 1 ? 'ml-5' : ''}>${inline(t)}</li>`);
+        out.push(first ? html`<ol start=${first}>${list}</ol>` : html`<ul>${list}</ul>`);
+      } else {
+        const text = take(l => l.trim() && !/^(\s*(```|~~~|>|[-*+] |\d+[.)] )|#{1,6} )/.test(l));
+        // A line that looks like something else but is not.
+        if (!text.length) text.push(lines[i++]);
+        out.push(html`<p class="whitespace-pre-wrap">${inline(text.join('\n'))}</p>`);
+      }
+    }
+    return out;
+  }, [text]);
+  return html`<div class="md min-w-0 leading-relaxed [overflow-wrap:anywhere]">${parts}</div>`;
+}
+
+const fileName = path => String(path || '').split(/[\\/]/).pop();
+
+/** What a tool is used for, in a few words. */
+function toolTitle(name, input = {}) {
+  const i = input || {};
+  const known = {
+    Bash: ['Run', i.command], PowerShell: ['Run', i.command], Read: ['Read', fileName(i.file_path)], Edit: ['Edit', fileName(i.file_path)],
+    Write: ['Write', fileName(i.file_path)], NotebookEdit: ['Edit', fileName(i.notebook_path)], Grep: ['Search', i.pattern], Glob: ['Find files', i.pattern],
+    WebFetch: ['Open', i.url], WebSearch: ['Search the web', i.query], Agent: ['Agent', i.description], Task: ['Agent', i.description],
+    Skill: ['Skill', i.skill], AskUserQuestion: ['Asked you', i.questions?.[0]?.question], ExitPlanMode: ['Showed a plan', ''],
+  }[name];
+  if (known) return known;
+  return [name.replace(/^mcp__/, '').replace(/__/g, ', ').replace(/_/g, ' '), Object.values(i).find(v => typeof v === 'string') || ''];
+}
+
+function Detail({ name, input = {} }) {
+  const i = input || {};
+  const lines = (text, sign, c) => String(text).split('\n').map(l => html`<div class=${cx('px-3', c)}>${sign} ${l || ' '}</div>`);
+  const block = 'max-h-80 overflow-auto rounded-xl bg-soft py-2.5 font-mono text-[.8rem] leading-relaxed whitespace-pre';
+  if (i.old_string !== undefined || i.new_string !== undefined) {
+    return html`<div class="text-xs text-dim [overflow-wrap:anywhere]">${i.file_path}</div><div class=${block}>
+      ${i.old_string && lines(i.old_string, '-', 'text-bad')}${i.new_string && lines(i.new_string, '+', 'text-good')}</div>`;
+  }
+  if (name === 'Write') return html`<div class="text-xs text-dim [overflow-wrap:anywhere]">${i.file_path}</div><div class=${block}>${lines(i.content, '+', 'text-good')}</div>`;
+  const text = i.command || Object.entries(i).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join('\n');
+  return html`${i.command && i.description && html`<div class="text-sm text-dim">${i.description}</div>`}
+    <div class="max-h-80 overflow-auto rounded-xl bg-soft px-3 py-2.5 font-mono text-[.8rem] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">${text}</div>`;
+}
+
+// ---- Answering ----
+
+function always(ask) {
+  const all = Array.isArray(ask.always) ? ask.always : [];
+  const rules = all.flatMap(a => a.rules || []).map(r => r.ruleContent || r.toolName);
+  if (rules.length) return ['Always allow', rules.join(', ')];
+  if (all.some(a => a.type === 'setMode')) return ['Allow all edits', 'for the rest of this session'];
+  if (all.length) return ['Always allow', 'in this folder too'];
+  return null;
+}
+
+/** A permission prompt, a plan or a question, with everything that can be answered. */
+function Ask({ s, ask, small }) {
+  const [busyNow, setBusy] = useState(false);
+  const [answers, setAnswers] = useState({});
+  const [why, setWhy] = useState(null);
+  const answer = async reply => {
+    setBusy(true);
+    if (!await run({ do: 'answer', id: ask.id, ...reply }, true)) setBusy(false);
+  };
+  const deny = html`<button type="button" class="btn btn-sm" disabled=${busyNow} onClick=${() => setWhy('')}>${ask.tool === 'ExitPlanMode' ? 'Change the plan' : 'Deny'}</button>`;
+  const reason = why !== null && html`<form class="flex items-end gap-2" onSubmit=${e => { e.preventDefault(); answer({ allow: false, message: why }); }}>
+    <div class="min-w-0 flex-1 rounded-2xl border border-line px-3 py-1.5"><${Box} focus value=${why} onInput=${setWhy} onSend=${() => answer({ allow: false, message: why })} placeholder="What should Claude do instead? (optional)" /></div>
+    <button class="btn btn-main" disabled=${busyNow}>${ask.tool === 'ExitPlanMode' ? 'Send' : 'Deny'}</button><button type="button" class="btn" onClick=${() => setWhy(null)}>Back</button></form>`;
+  const frame = (title, body, buttons) => html`<section class=${cx('space-y-3 rounded-2xl border border-need/40 bg-need/5', small ? 'p-3' : 'p-4')} aria-label=${title} onClick=${e => e.stopPropagation()}>
+    <h3 class="text-sm font-semibold">${title}</h3>${body}${reason || html`<div class="flex flex-wrap items-center gap-2">${buttons}</div>`}</section>`;
+
+  if (ask.tool === 'AskUserQuestion') {
+    const questions = ask.input.questions || [];
+    const text = q => { const a = answers[q.question] || {}; return [...(a.picked || []), a.own?.trim()].filter(Boolean).join(', '); };
+    const submit = all => answer({ allow: true, answers: Object.fromEntries(questions.map(q => [q.question, all ? all : text(q)])) });
+    const direct = questions.length === 1 && !questions[0].multiSelect;
+    const pick = (q, label) => {
+      if (direct) return submit(label);
+      const a = answers[q.question] || {};
+      const had = (a.picked || []).includes(label);
+      const picked = q.multiSelect ? (had ? a.picked.filter(l => l !== label) : [...(a.picked || []), label]) : [label];
+      setAnswers({ ...answers, [q.question]: { ...a, picked, own: q.multiSelect ? a.own : '' } });
+    };
+    const own = (q, value) => setAnswers({ ...answers, [q.question]: { picked: q.multiSelect ? answers[q.question]?.picked : [], own: value } });
+    const ready = questions.every(q => text(q));
+    return frame(questions.length > 1 ? `${questions.length} questions` : 'Claude asks', questions.map(q => html`<div class="space-y-2">
+      <p class="font-medium">${q.question}</p>
+      <div class=${cx('grid gap-1.5', !small && 'sm:grid-cols-2')}>${(q.options || []).map(o => {
+        const on = answers[q.question]?.picked?.includes(o.label);
+        return html`<button type="button" disabled=${busyNow} aria-pressed=${direct ? null : String(!!on)} class=${cx('rounded-xl border bg-page px-3 py-2 text-left hover:border-ink', on ? 'border-ink ring-1 ring-ink' : 'border-line')} onClick=${() => pick(q, o.label)}>
+          <span class="block text-sm font-medium">${o.label}</span>${o.description && html`<span class="block text-xs text-dim">${o.description}</span>`}</button>`;
+      })}</div>
+      <div class="rounded-xl border border-line bg-page px-3 py-1.5 text-sm"><${Box} value=${answers[q.question]?.own || ''} onInput=${v => own(q, v)} onSend=${() => ready && submit()} placeholder="Or answer in your own words" /></div>
+    </div>`), ready && html`<button type="button" class="btn btn-main btn-sm" disabled=${busyNow} onClick=${() => submit()}>Send answer</button>`);
+  }
+  if (ask.tool === 'ExitPlanMode') {
+    return frame('Claude has a plan', html`<div class=${cx('overflow-y-auto rounded-xl border border-line bg-page p-4', small ? 'max-h-48' : 'max-h-[45vh]')}><${Markdown} text=${ask.input.plan || 'The plan is in the terminal.'} /></div>`, html`
+      <button type="button" class="btn btn-main btn-sm" disabled=${busyNow} onClick=${() => answer({ allow: true, mode: 'auto' })}>Approve, go on in auto mode</button>
+      <button type="button" class="btn btn-sm" disabled=${busyNow} onClick=${() => answer({ allow: true, mode: 'manual' })}>Approve, ask me before edits</button>${deny}`);
+  }
+  const [verb, what] = toolTitle(ask.tool, ask.input);
+  const more = always(ask);
+  return frame(ask.input.command ? 'Run this command?' : `${verb}${what ? ` ${String(what).split('\n')[0].slice(0, 80)}` : ''}?`, html`<div class="space-y-2"><${Detail} name=${ask.tool} input=${ask.input} /></div>`, html`
+    <button type="button" class="btn btn-main btn-sm" disabled=${busyNow} onClick=${() => answer({ allow: true })}>Allow</button>
+    ${more && html`<button type="button" class="btn btn-sm" title=${more[1]} disabled=${busyNow} onClick=${() => answer({ allow: true, always: true })}>${more[0]}</button>`}
+    ${deny}
+    ${s.mode !== 'auto' && html`<button type="button" class="btn btn-sm text-busy" title="Allows this, and Claude goes on by itself from here" disabled=${busyNow} onClick=${() => answer({ allow: true, mode: 'auto' })}>Allow and switch to auto</button>`}`);
+}
+
+const Asks = ({ s, small }) => s.asks?.length ? s.asks.map(a => html`<${Ask} key=${a.id} s=${s} ask=${a} small=${small} />`)
+  : s.waiting && html`<div class="rounded-2xl border border-need/40 bg-need/5 p-3 text-sm">${s.text.replace(/^needs you: /, '')}<div class="mt-1 text-dim">This one has to be answered in its terminal.</div></div>`;
+
+// ---- Overview ----
+
+const FILTERS = [['all', 'All'], ['needs', 'Needs you'], ['busy', 'Working'], ['idle', 'Ready'], ['cut', 'Interrupted']];
 
 function headline() {
-  const [needs, cut, open] = ['needs', 'cut', 'open'].map(g => sessions(g).length);
-  const working = sessions('open').filter(s => kind(s) === 'working').length;
-  const unfinished = sessions('cut').filter(s => s.unfinished).length;
-  if (needs) return `${many(needs, 'session')} ${needs === 1 ? 'is' : 'are'} waiting for you`;
-  if (unfinished) return `${many(unfinished, 'session')} ${unfinished === 1 ? 'was' : 'were'} interrupted before finishing`;
-  if (working) return `Nothing needs you, ${working} working`;
-  if (open) return 'All sessions have finished';
-  return cut ? 'Your sessions can be reopened' : 'No session is open';
+  const n = kind => state.sessions.filter(s => kindOf(s) === kind).length;
+  if (n('needs')) return `${many(n('needs'), 'session')} ${n('needs') === 1 ? 'needs' : 'need'} you`;
+  if (n('busy')) return `${many(n('busy'), 'session')} working, nothing needs you`;
+  if (n('idle')) return 'Everything is done';
+  return n('cut') ? 'Pick up where you left off' : 'Start your first session';
 }
 
-function row(s) {
-  const title = s.account ? `${s.account}: ${s.title}` : s.title;
-  return h('li.row' + (picked.has(s.tab) ? '.on' : ''), { onclick: e => { if (e.target.type !== 'checkbox') pick(s.tab); } },
-    s.group === 'outside' ? h('span') : h('input', {
-      type: 'checkbox', checked: picked.has(s.tab), 'aria-label': `Select ${s.folder}`, 'data-id': 'box ' + s.tab,
-      onchange: () => pick(s.tab, true),
-    }),
-    h('button.open.cut-text', { type: 'button', 'data-id': 'row ' + s.tab }, s.folder),
-    h('span.title.cut-text', title || ''),
-    h('span.quiet', ago(s.at)),
-    s.text ? h(`span.state.cut-text${kind(s) === 'cut' ? '' : '.' + (kind(s) || 'quiet')}`, s.text) : null);
+const matches = s => {
+  const words = ui.find.toLowerCase().split(/\s+/).filter(Boolean);
+  const text = `${s.folder} ${s.title} ${s.place} ${s.account || ''}`.toLowerCase();
+  return words.every(w => text.includes(w));
+};
+
+function toggle(tab) {
+  const picked = new Set(ui.picked);
+  picked.has(tab) ? picked.delete(tab) : picked.add(tab);
+  set({ picked });
 }
 
-function group(name, list, title, about, more) {
-  if (!list.length) return null;
-  return h('section.group', h('.name', h('h3', title), about && h('span.quiet', about), more), h('ul', list.map(row)));
+const Tick = ({ s }) => html`<input type="checkbox" class="size-4 shrink-0 accent-ink" checked=${ui.picked.has(s.tab)} aria-label=${`Select ${nameOf(s)}`} onClick=${e => e.stopPropagation()} onChange=${() => toggle(s.tab)} />`;
+
+const moreItems = s => [
+  live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
+  live(s) && !s.waiting && { name: 'Compact the conversation', about: 'Shorter, so that it uses less of your limit', run: () => send([s], '/compact') },
+  shut(s) && { name: 'Reopen', run: () => reopen([s], false) },
+  { name: 'Copy the command to resume', run: () => navigator.clipboard.writeText(s.resume).then(() => note('Copied'), () => note(s.resume)) },
+  live(s) && null,
+  live(s) && { name: 'Close', about: 'The conversation is kept', bad: true, run: () => close([s]) },
+  s.group === 'cut' && { name: 'Remove from the list', about: 'The conversation is kept', bad: true, run: () => run({ do: 'forget', tab: s.tab }) },
+];
+
+function Reply({ s }) {
+  const [text, setText] = useState(drafts.get(keyOf(s)) || '');
+  const write = v => { setText(v); drafts.set(keyOf(s), v); };
+  const go = async () => { if (!text.trim()) return; const t = text; write(''); if (!await send([s], t)) write(t); };
+  return html`<div class="flex items-end gap-1.5 rounded-2xl border border-line py-1 pr-1 pl-3 text-sm focus-within:border-ink" onClick=${e => e.stopPropagation()}>
+    <div class="min-w-0 flex-1 py-1"><${Box} value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message, for when it is done' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
+    <button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
 }
 
-function showSessions() {
-  if (!state) return;
-  const active = document.activeElement;
-  const focus = active?.dataset?.id;
-  const caret = active?.id === 'message' && [active.selectionStart, active.selectionEnd];
-  const cut = sessions('cut');
-  const reopen = cut.length > 1 && h('button.link', {
-    type: 'button', 'data-id': 'reopen all',
-    onclick: () => run({ do: 'open', tabs: cut.map(s => s.tab), carryOn: false }),
-  }, `Reopen all ${cut.length}`);
-  const main = $('main');
-  if (!$('list')) main.replaceChildren(h('div', { id: 'above' }), h('.split', h('div', { id: 'list' }), h('div', { id: 'side' })));
-  $('list').replaceChildren(...[
-    group('needs', sessions('needs'), 'Needs you'),
-    group('open', sessions('open'), 'Open now'),
-    group('cut', cut, 'Interrupted', 'the computer or the tab was closed', reopen),
-    group('outside', sessions('outside'), 'Open, but started without sherd'),
-    group('closed', sessions('closed'), 'Recently closed'),
-    !state.sessions.length && h('p.text', 'Start a session here, or type claude in any new terminal. It will show up on this page.'),
-  ].filter(Boolean));
-  $('above').replaceChildren(...[
-    h('.top', h('h2', headline()), h('button.act', { type: 'button', 'data-id': 'new', onclick: newSession }, 'New session')),
-    tile(),
-    !state.setUp && h('p.notice', 'sherd is not connected to Claude Code yet. Type sherd install in a terminal, then open new terminals.'),
-    state.away && h('p.notice', 'Away mode is on: the deputy answers for you. Type sherd back in a terminal to end it.'),
-    state.expiring > 0 && h('p.notice', `Claude Code deletes ${many(state.expiring, 'old conversation')} within 3 days. `,
-      h('button.link', { type: 'button', onclick: () => go('history') }, 'Keep them longer')),
-  ].filter(Boolean));
-  // The panel stays where it is, or whoever types there would lose the text box.
-  const old = $('side').firstChild;
-  const now = panel(old);
-  if (now !== old) $('side').replaceChildren(now);
-  const again = focus && main.querySelector(`[data-id="${CSS.escape(focus)}"]`);
-  if (again && again !== document.activeElement) {
-    again.focus({ preventScroll: true });
-    if (caret && again.id === 'message') again.setSelectionRange(...caret);
-  }
+function Card({ s }) {
+  const waiting = sent.get(keyOf(s))?.at(-1);
+  return html`<article class=${cx('card flex min-w-0 cursor-pointer flex-col gap-3 p-4 transition-shadow hover:shadow-md', ui.picked.has(s.tab) && 'ring-2 ring-ink')} onClick=${() => openChat(s)}>
+    <div class="flex items-center gap-2.5"><${Dot} s=${s} />
+      <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold">${nameOf(s)}</button>
+      <span class="text-xs text-dim">${ago(s.at)}</span><${Tick} s=${s} /></div>
+    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}</div>
+    ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${waiting.text}` : glance(s) || 'Nothing said yet'}</p>`}
+    <div class="mt-auto space-y-2">${!s.waiting && html`<${Reply} key=${keyOf(s)} s=${s} />`}
+      <div class="-mx-1.5 flex items-center" onClick=${e => e.stopPropagation()}><${Settings} list=${[s]} up />
+        <span class="flex-1" />${busy(s) && html`<button type="button" class="icon" title="Stop" aria-label="Stop" onClick=${() => stop([s])}><${Icon} name="stop" /></button>`}
+        <${Menu} up right c="icon" title="More" label=${html`<${Icon} name="more" />`} items=${moreItems(s)} /></div></div>
+  </article>`;
 }
 
-/** What can be done with the picked sessions. Stays as it is while nothing about them changes: someone may be typing. */
-function panel(old) {
-  const all = state.sessions.filter(s => picked.has(s.tab));
-  const id = JSON.stringify([all, state.models]);
-  if (old && old.dataset.about === id) {
-    old.classList.toggle('shown', sheet && all.length > 0);
-    return old;
-  }
-  const el = h('aside.panel' + (sheet && all.length ? '.shown' : ''), { 'aria-label': 'Selected sessions' });
-  el.dataset.about = id;
-  const close = h('button.link.close', { type: 'button', onclick: () => { sheet = false; showSessions(); } }, 'Close');
-  if (!all.length) {
-    el.append(h('p.quiet', 'Select a session to answer it, change its model or reopen it. Tick several to change them together.'));
-    return el;
-  }
-  const tabs = all.map(s => s.tab);
-  const one = all.length === 1 ? all[0] : null;
-  el.append(close, one
-    ? h('div', h('h3', one.folder), h('p', one.title || ''), h('p.quiet', one.place + (one.account ? `, account ${one.account}` : '')))
-    : h('div', h('h3', many(all.length, 'session')), h('p.quiet', [...new Set(all.map(s => s.folder))].join(', '))));
-  const live = all.filter(s => ['needs', 'open'].includes(s.group));
-  const shut = all.filter(s => ['cut', 'closed'].includes(s.group));
-  if (one?.group === 'outside') {
-    el.append(h('p', 'This session was started without sherd, so sherd can see it but not change it.'),
-      h('p', 'To add it, type /exit in its terminal once it is done. Then reopen it here, under Recently closed.'));
-    return el;
-  }
-  if (one && one.message && (one.group === 'needs' || one.group === 'open')) el.append(h('.said' + (one.group === 'needs' ? '.needs' : ''), one.message.trim()));
-  if (live.length) el.append(...live.every(s => s.locked)
-    ? [h('p', 'Answer it in its own terminal tab. Until then sherd leaves the session alone, so the question is not lost.')]
-    : change(live, one));
-  if (shut.length) {
-    const open = carryOn => () => run({ do: 'open', tabs: shut.map(s => s.tab), carryOn });
-    const busy = shut.some(s => s.unfinished);
-    el.append(h('.buttons',
-      h('button.act', { type: 'button', onclick: open(false) }, shut.length > 1 ? `Reopen ${shut.length}` : 'Reopen'),
-      busy && h('button.plain', { type: 'button', onclick: open(true) }, 'Reopen and continue'),
-      one?.group === 'cut' && h('button.plain', { type: 'button', onclick: () => run({ do: 'forget', tab: one.tab }) }, 'Remove from list')),
-    h('p.quiet', 'Opens in a new terminal tab with the same conversation.'));
-  }
-  return el;
+const Row = ({ s }) => html`<li class="flex cursor-pointer items-center gap-3 px-4 py-2.5 hover:bg-soft" onClick=${() => openChat(s)}>
+  ${s.group === 'outside' ? html`<${Dot} s=${s} />` : html`<${Tick} s=${s} />`}
+  <button type="button" class="min-w-0 flex-1 truncate text-left"><span class="font-medium">${nameOf(s)}</span> <span class="text-sm text-dim">${s.folder}</span></button>
+  <span class="hidden text-sm text-dim sm:block">${s.group === 'cut' ? s.text : ''}</span><span class="w-9 text-right text-xs text-dim">${ago(s.at)}</span>
+  ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${e => { e.stopPropagation(); reopen([s], !!s.unfinished); }}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}</li>`;
 
-  function change(live, one) {
-    const to = live.map(s => s.tab);
-    const key = tabs.join(' ');
-    const box = h('textarea', {
-      id: 'message', 'data-id': 'message ' + key, value: drafts.get(key) || '', oninput: () => drafts.set(key, box.value),
-      onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send(); },
-    });
-    async function send() {
-      if (!box.value.trim()) return box.focus();
-      const text = box.value;
-      if (await run({ do: 'send', tabs: to, message: text })) { drafts.delete(key); box.value = ''; }
+const Section = ({ title, about, action, children }) => html`<section class="mt-8"><div class="mb-3 flex items-end gap-3"><div class="flex-1"><h2 class="font-semibold">${title}</h2>${about && html`<p class="text-sm text-dim">${about}</p>`}</div>${action}</div>${children}</section>`;
+
+function Notices() {
+  const box = (text, button) => html`<div class="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-soft px-4 py-3 text-sm"><span class="flex-1">${text}</span>${button}</div>`;
+  return html`${!state.setUp && box('sherd is not connected to Claude Code yet. Type sherd install in a terminal, then open new terminals.')}
+    ${state.expiring > 0 && box(`Claude Code deletes ${many(state.expiring, 'old conversation')} within 3 days.`, html`<button type="button" class="btn btn-sm" onClick=${() => set({ page: 'history' })}>Keep them longer</button>`)}`;
+}
+
+function Overview() {
+  const all = state.sessions.filter(matches);
+  const list = kind => all.filter(s => kindOf(s) === kind);
+  const cards = ['needs', 'busy', 'idle'].filter(k => ui.show === 'all' || ui.show === k).flatMap(list);
+  const cut = ['all', 'cut'].includes(ui.show) ? list('cut') : [];
+  const rows = l => html`<ul class="card divide-y divide-line overflow-hidden">${l.map(s => html`<${Row} key=${s.tab} s=${s} />`)}</ul>`;
+  const shown = ui.show === 'all';
+  return html`<div class="mx-auto w-full max-w-7xl px-4 py-6 pb-40 md:px-8 md:py-8">
+    <div class="flex flex-wrap items-center gap-3"><h1 class="flex-1 text-2xl font-semibold tracking-tight">${headline()}</h1>
+      <button type="button" class="btn btn-main" onClick=${newSession}><${Icon} name="plus" /> New session</button></div>
+    <${Notices} />
+    <div class="mt-5 flex flex-wrap items-center gap-2">
+      ${FILTERS.map(([id, name]) => {
+        const n = id === 'all' ? null : state.sessions.filter(s => kindOf(s) === id).length;
+        return html`<button type="button" aria-pressed=${String(ui.show === id)} class=${cx('btn btn-sm', ui.show === id && 'btn-main')} onClick=${() => set({ show: id })}>${name}${n !== null && html` <span class="opacity-60">${n}</span>`}</button>`;
+      })}
+      <label class="ml-auto flex h-9 w-full items-center gap-2 rounded-full border border-line px-3 focus-within:border-ink sm:w-60"><${Icon} name="search" c="size-4 text-dim" /><input type="text" class="min-w-0 flex-1 bg-transparent text-sm placeholder:text-dim" placeholder="Find a session" aria-label="Find a session" value=${ui.find} onInput=${e => set({ find: e.target.value })} /></label>
+    </div>
+    ${cards.length > 0 && html`<div class="mt-5 grid grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] gap-4">${cards.map(s => html`<${Card} key=${keyOf(s)} s=${s} />`)}</div>`}
+    ${cut.length > 0 && html`<${Section} title="Interrupted" about="The computer or the tab was closed" action=${cut.length > 1 && html`<button type="button" class="btn btn-sm" onClick=${() => reopen(cut, false)}>Reopen all ${cut.length}</button>`}>${rows(cut)}<//>`}
+    ${shown && list('outside').length > 0 && html`<${Section} title="Started without sherd" about="You can read these here. To manage one, close it and reopen it from this page.">${rows(list('outside'))}<//>`}
+    ${shown && list('closed').length > 0 && html`<${Section} title="Recently closed">${rows(list('closed'))}<//>`}
+    ${!all.length && html`<p class="mt-16 text-center text-dim">${ui.find ? 'No session fits that.' : 'Start a session here, or type claude in a new terminal. It will show up on this page.'}</p>`}
+    ${ui.picked.size > 0 && html`<${Bulk} />`}
+  </div>`;
+}
+
+/** Everything that can be done with several sessions at once. */
+function Bulk() {
+  const [text, setText] = useState('');
+  const list = state.sessions.filter(s => ui.picked.has(s.tab));
+  const [up, down] = [list.filter(live), list.filter(shut)];
+  const go = async () => { if (text.trim() && await send(list, text)) setText(''); };
+  return html`<div class="fixed inset-x-3 bottom-18 z-20 mx-auto max-w-3xl rounded-3xl border border-line bg-page p-3 shadow-2xl md:bottom-6 md:left-60" role="region" aria-label="Selected sessions">
+    <div class="flex items-end gap-2 px-1.5"><div class="min-w-0 flex-1 py-1.5"><${Box} value=${text} onInput=${setText} onSend=${go} placeholder=${`Message ${many(list.length, 'session')}`} /></div>
+      <button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
+    <div class="mt-1.5 flex flex-wrap items-center gap-1">${up.length > 0 && html`<${Settings} list=${up} up />`}
+      ${up.some(busy) && html`<button type="button" class="pick" onClick=${() => stop(up.filter(busy))}>Stop</button>`}
+      ${up.length > 0 && html`<button type="button" class="pick" onClick=${() => run({ do: 'send', tabs: up.map(s => s.tab), now: true })}>Restart</button><button type="button" class="pick text-bad" onClick=${() => close(up)}>Close</button>`}
+      ${down.length > 0 && html`<button type="button" class="pick" onClick=${() => reopen(down, false)}>Reopen ${down.length}</button>`}
+      <span class="flex-1" /><button type="button" class="pick" onClick=${() => set({ picked: new Set(state.sessions.filter(live).map(s => s.tab)) })}>Select all open</button><button type="button" class="pick" onClick=${() => set({ picked: new Set() })}>Done</button></div></div>`;
+}
+
+// ---- Chats ----
+
+/** The conversation, read again whenever it has grown. */
+function useChat(s) {
+  const key = keyOf(s);
+  const [, again] = useState(0);
+  useEffect(() => {
+    let gone = false;
+    const get = async () => {
+      const had = chats.get(key);
+      const part = await read(`chat=${s.tab}${had ? `&since=${had.to}` : ''}`).catch(() => null);
+      if (!part) return;
+      const old = chats.get(key);
+      if (!had || part.fresh) chats.set(key, part);
+      // Two answers may have been on their way at once.
+      else if (old.to === had.to) chats.set(key, { ...old, items: old.items.concat(part.items), to: part.to, tokens: part.tokens || old.tokens });
+      const typed = chats.get(key).items.filter(i => i.kind === 'you').slice(-20);
+      const open = (sent.get(key) || []).filter(m => !typed.some(i => i.text.trim() === m.text.trim() && Date.parse(i.at) > m.at - 5000) && Date.now() - m.at < 600000);
+      if (sent.has(key)) open.length ? sent.set(key, open) : sent.delete(key);
+      if (!gone) again(n => n + 1);
+      draw();
+    };
+    get();
+    return () => { gone = true; };
+  }, [key, s.tab, s.size, s.at]);
+  const earlier = async () => {
+    const had = chats.get(key);
+    const part = await read(`chat=${s.tab}&before=${had.from}`).catch(() => null);
+    if (part) { const now = chats.get(key); chats.set(key, { ...now, items: part.items.concat(now.items), from: part.from }); again(n => n + 1); }
+  };
+  return [chats.get(key), earlier];
+}
+
+function Tool({ tool, result }) {
+  const [open, setOpen] = useState(false);
+  const [verb, what] = toolTitle(tool.name, tool.input);
+  return html`<div><button type="button" aria-expanded=${String(open)} class="flex w-full items-center gap-2 rounded-lg py-0.5 text-left text-sm text-dim hover:text-ink" onClick=${() => setOpen(!open)}>
+      <${Icon} name="right" c=${cx('size-3.5 transition-transform', open && 'rotate-90')} /><span class=${cx('shrink-0', result?.failed && 'text-bad')}>${verb}</span><span class="truncate font-mono text-[.8rem] opacity-80">${String(what || '').split('\n')[0]}</span></button>
+    ${open && html`<div class="mt-1.5 mb-3 space-y-2 pl-5.5"><${Detail} name=${tool.name} input=${tool.input} />
+      ${result?.text && html`<div class=${cx('max-h-60 overflow-auto rounded-xl border border-line px-3 py-2 font-mono text-[.8rem] whitespace-pre-wrap [overflow-wrap:anywhere]', result.failed && 'text-bad')}>${result.text}</div>`}</div>`}</div>`;
+}
+
+/** Tools one after the other are one line until somebody wants to see them. */
+function Tools({ list, results, last }) {
+  const [open, setOpen] = useState(false);
+  const show = open || list.length < 4 ? list : last ? list.slice(-2) : [];
+  const hidden = list.length - show.length;
+  const failed = list.filter(t => results.get(t.id)?.failed).length;
+  return html`<div>${(hidden > 0 || open && list.length > 3) && html`<button type="button" class="flex items-center gap-2 py-0.5 text-sm text-dim hover:text-ink" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}><${Icon} name="right" c=${cx('size-3.5', open && 'rotate-90')} />${many(open ? list.length : hidden, 'step')}${failed ? `, ${failed} failed` : ''}</button>`}
+    ${show.map(t => html`<${Tool} key=${t.id} tool=${t} result=${results.get(t.id)} />`)}</div>`;
+}
+
+const You = ({ text, about, faint }) => html`<div class="flex flex-col items-end gap-1"><div class=${cx('max-w-[85%] rounded-3xl bg-soft px-4 py-2.5 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]', faint && 'opacity-60')}>${text}</div>${about && html`<div class="flex items-center gap-2 text-xs text-dim">${about}</div>`}</div>`;
+
+function Thread({ s, chat, earlier }) {
+  const results = useMemo(() => new Map((chat?.items || []).filter(i => i.kind === 'result').map(i => [i.id, i])), [chat]);
+  const groups = useMemo(() => {
+    const out = [];
+    for (const i of chat?.items || []) {
+      if (i.kind === 'result') continue;
+      if (i.kind === 'tool' && out.at(-1)?.kind === 'tools') out.at(-1).list.push(i);
+      else out.push(i.kind === 'tool' ? { kind: 'tools', list: [i] } : i);
     }
-    const options = (name, field, list) => h('div', { role: 'group', 'aria-label': name }, h('span.label', name),
-      h('.options', list.map(o => h('button', {
-        type: 'button', 'aria-pressed': String(!!one?.[field] && (field === 'effort' ? one[field] === o : one[field].includes(o))),
-        onclick: () => o === 'other...' ? otherModel(to) : run({ do: 'send', tabs: to, [field]: o }),
-      }, o === 'other...' ? 'Other' : o))));
-    return [
-      one?.queued && h('p.quiet', 'A change is queued and follows once the session is idle.'),
-      h('div', h('label', { htmlFor: 'message' }, one?.asking ? 'Your answer' : 'Message'), box),
-      h('.buttons', h('button.act', { type: 'button', onclick: send }, 'Send'),
-        h('button.plain', { type: 'button', onclick: () => run({ do: 'send', tabs: to }) }, 'Restart')),
-      options('Model', 'model', state.models), options('Effort', 'effort', state.efforts),
-      h('p.quiet', 'The session restarts in its own tab for this and keeps its conversation. Text you typed there but did not send is lost.'),
-    ].filter(Boolean);
-  }
+    return out;
+  }, [chat]);
+  const queued = s.queued;
+  const waiting = (sent.get(keyOf(s)) || []).filter(m => !queued?.message?.includes(m.text));
+  return html`${chat?.from > 0 && html`<button type="button" class="btn btn-sm mx-auto flex" onClick=${earlier}>Show earlier messages</button>`}
+    ${groups.map((g, n) => g.kind === 'you' ? html`<${You} text=${g.text} />`
+      : g.kind === 'claude' ? html`<${Markdown} text=${g.text} />`
+      : g.kind === 'tools' ? html`<${Tools} key=${g.list[0].id} list=${g.list} results=${results} last=${n === groups.length - 1 && busy(s)} />`
+      : g.kind === 'error' ? html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${g.text}</div>`
+      : html`<div class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
+    ${waiting.map(m => html`<${You} text=${m.text} faint about="Sending" />`)}
+    ${queued?.message && html`<${You} text=${queued.message} faint about=${html`Sent when Claude is done
+      <button type="button" class="underline hover:text-ink" onClick=${() => run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>Interrupt and send now</button>
+      <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
+    ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
+    ${busy(s) && html`<div class="flex items-center gap-2.5 text-sm text-dim"><${Dot} s=${s} />${statusText(s)}</div>`}
+    ${s.group === 'needs' && !s.waiting && !s.asking && s.message && html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${s.message}</div>`}`;
+}
+
+function Chat({ s }) {
+  const key = keyOf(s);
+  const [chat, earlier] = useChat(s);
+  const [, typed] = useState(0);
+  const text = drafts.get(key) || '';
+  const write = v => { drafts.set(key, v); typed(n => n + 1); };
+  const scroll = useRef();
+  const low = useRef(true);
+  const height = useRef(0);
+  // Stays at the end while new text arrives, unless the person has scrolled up to read.
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    if (low.current) el.scrollTop = el.scrollHeight;
+    else if (el.scrollTop < 60 && height.current && el.scrollHeight > height.current) el.scrollTop += el.scrollHeight - height.current;
+    height.current = el.scrollHeight;
+  });
+  useEffect(() => { low.current = true; height.current = 0; scroll.current.scrollTop = scroll.current.scrollHeight; }, [key]);
+  const go = async more => {
+    if (!text.trim()) return;
+    write('');
+    low.current = true;
+    if (shut(s)) expect();
+    if (!await send([s], text, more)) write(text);
+  };
+  const used = chat?.tokens;
+  const readOnly = s.group === 'outside';
+  return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)}>
+    <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
+      <button type="button" class="icon md:hidden" aria-label="All chats" onClick=${() => set({ session: null })}><${Icon} name="back" c="size-5" /></button>
+      <div class="min-w-0 flex-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1>
+        <p class="flex items-center gap-1.5 truncate text-xs text-dim"><${Dot} s=${s} />${statusText(s)}, ${s.place}${s.account ? `, account ${s.account}` : ''}</p></div>
+      ${used > 0 && html`<span class="hidden text-xs text-dim sm:block" title="How much Claude reads with every answer. /compact makes it shorter.">${amount(used)} tokens</span>`}
+      ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${() => reopen([s], !!s.unfinished)}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}
+      ${!readOnly && html`<${Menu} up=${false} right c="icon" title="More" label=${html`<${Icon} name="more" />`} items=${moreItems(s)} />`}</header>
+    <div ref=${scroll} class="min-h-0 flex-1 overflow-y-auto" tabindex="0" aria-label="Conversation" onScroll=${e => { const t = e.target; low.current = t.scrollHeight - t.scrollTop - t.clientHeight < 60; }}>
+      <div class="mx-auto max-w-3xl space-y-5 px-4 py-6 md:px-6">
+        ${chat ? html`<${Thread} s=${s} chat=${chat} earlier=${earlier} />` : html`<p class="text-dim">Reading...</p>`}
+        ${chat && !chat.items.length && !sent.get(key) && !busy(s) && html`<p class="py-16 text-center text-dim">Nothing said yet. What should Claude do in ${s.folder}?</p>`}
+      </div></div>
+    <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} />
+      ${readOnly ? html`<p class="rounded-2xl bg-soft px-4 py-3 text-sm text-dim">This session was started without sherd, so it can only be read here. To manage it, type /exit in its terminal and reopen it from this page.</p>`
+      : !s.waiting && html`<div class="rounded-3xl border border-line bg-page p-2 shadow-sm focus-within:border-ink">
+        <div class="px-2.5 pt-1.5 pb-2"><${Box} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Write the next message. Claude gets it when it is done' : 'Message Claude'} /></div>
+        <div class="flex items-center">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
+          ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
+          <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
+  </section>`;
+}
+
+const GROUPS = [['needs', 'Needs you'], ['busy', 'Working'], ['idle', 'Ready'], ['cut', 'Interrupted'], ['outside', 'Without sherd'], ['closed', 'Closed']];
+/** The chats in the order of the list. */
+const ordered = () => GROUPS.flatMap(([k]) => state.sessions.filter(s => kindOf(s) === k && matches(s)));
+
+function Chats() {
+  const s = current();
+  useEffect(() => { if (!ui.session && matchMedia('(min-width: 768px)').matches && ordered()[0]) set({ session: keyOf(ordered()[0]) }); });
+  return html`<div class="flex min-h-0 flex-1">
+    <div class=${cx('w-full shrink-0 flex-col border-line md:flex md:w-72 md:border-r lg:w-80', ui.session ? 'hidden' : 'flex')}>
+      <div class="flex items-center gap-2 p-3"><label class="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-soft px-3"><${Icon} name="search" c="size-4 text-dim" /><input type="text" class="min-w-0 flex-1 bg-transparent text-sm placeholder:text-dim" placeholder="Find a session" aria-label="Find a session" value=${ui.find} onInput=${e => set({ find: e.target.value })} /></label>
+        <button type="button" class="icon" title="New session" aria-label="New session" onClick=${newSession}><${Icon} name="plus" c="size-5" /></button></div>
+      <nav class="min-h-0 flex-1 overflow-y-auto px-2 pb-20" aria-label="Sessions">${GROUPS.map(([kind, name]) => {
+        const list = state.sessions.filter(s => kindOf(s) === kind && matches(s));
+        return list.length > 0 && html`<div key=${kind}><h2 class="px-3 pt-4 pb-1.5 text-xs font-medium text-dim">${name}</h2>${list.map(one => html`
+          <button type="button" key=${keyOf(one)} aria-current=${keyOf(one) === ui.session ? 'true' : null} class=${cx('flex w-full gap-2.5 rounded-xl px-3 py-2 text-left hover:bg-soft', keyOf(one) === ui.session && 'bg-soft')} onClick=${() => openChat(one)}>
+            <span class="flex h-5 items-center"><${Dot} s=${one} /></span><span class="min-w-0 flex-1"><span class="flex gap-2"><span class="flex-1 truncate text-sm font-medium">${nameOf(one)}</span><span class="text-xs text-dim">${ago(one.at)}</span></span>
+            <span class="block truncate text-xs text-dim">${one.folder}${live(one) && glance(one) ? `: ${glance(one).split('\n').pop()}` : ''}</span></span></button>`)}</div>`;
+      })}</nav></div>
+    ${s ? html`<${Chat} key=${s.tab} s=${s} />` : html`<div class="hidden flex-1 items-center justify-center text-dim md:flex">Choose a session</div>`}
+  </div>`;
 }
 
 // ---- Dialogs ----
 
-/** `work` gets the form and returns false to keep the dialog open. */
-function dialog(title, content, button, work, danger) {
-  const el = $('dialog');
-  const submit = button && h('button.act' + (danger ? '.delete' : ''), { type: 'submit' }, button);
-  const form = h('form', {
-    onsubmit: async e => {
-      e.preventDefault();
-      if (!work) return;
-      submit.disabled = true;
-      const done = await work(form);
-      submit.disabled = false;
-      if (done !== false) el.close();
-    },
-  }, h('h3', title), content, h('.buttons', submit, h('button.plain', { type: 'button', onclick: () => el.close() }, danger ? 'No, go back' : 'Cancel')));
-  document.body.append($('note'));
-  el.replaceChildren(form);
-  if (!el.open) el.showModal();
-  if (danger) form.querySelector('.plain').focus();
-}
+const sure = (title, about, button, run) => set({ dialog: { title, about, button, run, danger: true } });
+const prompt = (title, label, button, run) => set({ dialog: { title, button, fields: [{ id: 'value', label }], run: f => run(f.value) } });
 
-const field = (id, label, props) => h('div', h('label', { htmlFor: id }, label),
-  h('input' + (props?.secret ? '.secret' : ''), { id, type: 'text', autocomplete: 'off', spellcheck: false, ...props, secret: undefined }));
-
-const sure = (question, button, job) => dialog(question, null, button, () => run(job), true);
-
-const otherModel = tabs => dialog('Change to which model?', field('model', 'Name of the model'), 'Change model',
-  form => form.model.value.trim() ? run({ do: 'send', tabs, model: form.model.value }) : false);
-
-/** Finds a folder by typing. `use` gets its path. */
-async function folders(title, use, second) {
-  const box = h('ul.found', h('li.quiet', 'Reading...'));
-  let all = [];
-  const show = () => {
-    const text = $('search').value.trim();
-    const words = text.toLowerCase().split(/\s+/);
-    const name = r => r.name.toLowerCase().startsWith(words[0]) ? 0 : r.name.toLowerCase().includes(words[0]) ? 1 : 2;
-    const fits = all.filter(r => words.every(w => r.path.toLowerCase().includes(w))).sort((a, b) => text ? name(a) - name(b) : 0);
-    const found = fits.slice(0, 60).map(r => ({ path: r.path, name: r.name, about: r.place }));
-    if (/[\\/]/.test(text)) found.push({ path: text, name: 'This folder', about: text });
-    const choose = path => async () => { if (await use(path) !== false) $('dialog').close(); };
-    box.replaceChildren(...found.map(f => h('li',
-      h('button', { type: 'button', onclick: choose(f.path) },
-        h('strong.cut-text', f.name), h('span.quiet.cut-text', f.about)))));
-    if (!found.length) box.append(h('li.quiet', all.length ? 'No folder has that in its name. You can also type a whole path.' : 'No folders found yet. Type a whole path.'));
+function Dialog() {
+  const d = ui.dialog;
+  const el = useRef();
+  const [busyNow, setBusy] = useState(false);
+  useEffect(() => {
+    if (d && !el.current.open) el.current.showModal();
+    if (d) (el.current.querySelector('[data-first]') || el.current.querySelector('input, textarea'))?.focus();
+  }, [d]);
+  if (!d) return null;
+  const end = () => set({ dialog: null });
+  const submit = async e => {
+    e.preventDefault();
+    const values = Object.fromEntries(new FormData(e.target));
+    if (d.fields?.some(f => !f.optional && !String(values[f.id] ?? '').trim())) return;
+    setBusy(true);
+    const done = d.run ? await d.run(values) : true;
+    setBusy(false);
+    if (done !== null && done !== false && ui.dialog === d) end();
   };
-  const last = second && h('label', h('input', { type: 'checkbox', id: 'last' }), ' ' + second);
-  dialog(title, [field('search', 'Search, or type a whole path', { oninput: show }), last, box], null, null);
-  $('search').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); box.querySelector('button')?.click(); } };
-  $('search').focus();
-  try { all = await read('repos'); } catch { /* a path still works */ }
-  if ($('search')) show();
+  return html`<dialog ref=${el} class="m-auto w-[min(34rem,calc(100vw-2rem))] rounded-3xl border border-line bg-page p-0 text-ink shadow-2xl backdrop:bg-black/40" onClose=${end} onClick=${e => { if (e.target === el.current) end(); }}>
+    ${d.body ? html`<${d.body} end=${end} />` : html`<form class="space-y-4 p-6" onSubmit=${submit}>
+      <h2 class="text-lg font-semibold">${d.title}</h2>${d.about && html`<p class="max-h-[60vh] overflow-y-auto leading-relaxed whitespace-pre-wrap text-dim">${d.about}</p>`}
+      ${d.fields?.map(f => html`<label class="block space-y-1.5"><span class="text-sm font-medium">${f.label}</span>
+        ${f.options ? html`<select name=${f.id} class="field">${f.options.map(([v, t]) => html`<option value=${v}>${t}</option>`)}</select>`
+        : f.long ? html`<textarea name=${f.id} rows="10" class="field h-auto py-2 font-mono text-[.8rem]">${f.value}</textarea>`
+        : html`<input name=${f.id} type=${f.secret ? 'password' : 'text'} autocomplete="off" spellcheck=${false} class="field" placeholder=${f.hint} />`}</label>`)}
+      <div class="flex justify-end gap-2 pt-2">${d.button && html`<button type="button" class="btn" data-first=${d.danger ? '' : null} onClick=${end}>Cancel</button>`}
+        <button class=${cx('btn btn-main', d.danger && 'border-bad! bg-bad! text-white!')} disabled=${busyNow}>${d.button || 'OK'}</button></div></form>`}
+  </dialog>`;
 }
 
-const newSession = () => folders('Start a session in which folder?',
-  folder => run({ do: 'new', folder, last: $('last').checked }), 'Go on with the last conversation there');
+/** Finds a folder by typing. */
+function Folders({ chosen, choose }) {
+  const [all, setAll] = useState(null);
+  const [text, setText] = useState('');
+  const [at, setAt] = useState(0);
+  useEffect(() => { read('repos').then(setAll, () => setAll([])); }, []);
+  const words = text.trim().toLowerCase().split(/\s+/);
+  const place = r => r.name.toLowerCase().startsWith(words[0]) ? 0 : r.name.toLowerCase().includes(words[0]) ? 1 : 2;
+  const found = (all || []).filter(r => words.every(w => r.path.toLowerCase().includes(w))).sort((a, b) => words[0] ? place(a) - place(b) : 0).slice(0, 50);
+  if (/[\\/]/.test(text)) found.push({ path: text.trim(), name: 'This folder', place: text.trim() });
+  const keys = e => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); setAt(Math.max(0, Math.min(found.length - 1, at + step))); }
+    if (e.key === 'Enter') { e.preventDefault(); if (found[at]) choose(found[at]); }
+  };
+  if (chosen) return html`<button type="button" class="flex w-full items-center gap-2.5 rounded-xl border border-line px-3 py-2 text-left hover:bg-soft" onClick=${() => choose(null)}><${Icon} name="folder" c="size-4 text-dim" /><span class="min-w-0 flex-1"><span class="block truncate font-medium">${chosen.name}</span><span class="block truncate text-xs text-dim">${chosen.place}</span></span><span class="text-sm text-dim">Change</span></button>`;
+  return html`<div><input type="text" class="field" data-first="" placeholder="Search a folder, or type a whole path" aria-label="Folder" value=${text} onInput=${e => { setText(e.target.value); setAt(0); }} onKeyDown=${keys} />
+    <ul class="mt-2 h-64 overflow-y-auto">${all === null && html`<li class="p-3 text-dim">Reading...</li>`}
+      ${found.map((r, n) => html`<li><button type="button" class=${cx('flex w-full items-center gap-2.5 rounded-xl px-3 py-1.5 text-left hover:bg-soft', n === at && 'bg-soft')} onClick=${() => choose(r)}><${Icon} name="folder" c="size-4 text-dim" /><span class="min-w-0"><span class="block truncate text-sm font-medium">${r.name}</span><span class="block truncate text-xs text-dim">${r.place}</span></span></button></li>`)}
+      ${all && !found.length && html`<li class="p-3 text-sm text-dim">No folder has that in its name. You can also type a whole path.</li>`}</ul></div>`;
+}
+
+function NewSession({ end }) {
+  const [folder, setFolder] = useState(null);
+  const [text, setText] = useState('');
+  const [last, setLast] = useState(false);
+  const [use, setUse] = useState({ mode: '', model: '', effort: '' });
+  const [busyNow, setBusy] = useState(false);
+  const go = async () => {
+    if (!folder || busyNow) return;
+    setBusy(true);
+    expect();
+    const ok = await run({ do: 'new', folder: folder.path, last, message: text, ...use });
+    setBusy(false);
+    if (ok) end(); else expected = null;
+  };
+  return html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">New session</h2>
+    <${Folders} chosen=${folder} choose=${setFolder} />
+    ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink"><div class="px-2 pt-1 pb-2"><${Box} focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder="What should Claude do? (optional)" /></div>
+      <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /></div></div>
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="size-4 accent-ink" checked=${last} onChange=${e => setLast(e.target.checked)} />Go on with the last conversation in this folder</label>`}
+    <div class="flex justify-end gap-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button type="button" class="btn btn-main" disabled=${!folder || busyNow} onClick=${go}>${busyNow ? 'Starting...' : 'Start'}</button></div></div>`;
+}
+const newSession = () => set({ dialog: { body: NewSession }, palette: false });
+
+const chooseFolder = (title, use) => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">${title}</h2>
+  <${Folders} choose=${async r => { if (r && await use(r.path)) end(); }} /><div class="flex justify-end"><button type="button" class="btn" onClick=${end}>Cancel</button></div></div>` } });
+
+async function away() {
+  if (state.away) {
+    const text = await run({ do: 'away', on: false }, true);
+    if (text) set({ dialog: { title: 'You are back', about: text.trim() || 'Nobody asked anything while you were away.' } });
+    return;
+  }
+  const { rules } = await read('away').catch(() => ({ rules: '' }));
+  set({ dialog: {
+    title: 'Let a deputy answer while you are away?', button: 'Start away mode',
+    about: 'Another Claude session answers the questions of the others by your rules, and holds what it is unsure about. You see everything it answered when you come back.',
+    fields: [{ id: 'rules', label: 'Your rules', long: true, value: rules }], run: f => run({ do: 'away', on: true, rules: f.rules }),
+  } });
+}
+
+/** Ctrl+K: goes anywhere and starts anything by typing. */
+function Palette() {
+  const [text, setText] = useState('');
+  const [at, setAt] = useState(0);
+  const el = useRef();
+  useEffect(() => { el.current.showModal(); }, []);
+  const end = () => set({ palette: false });
+  const live1 = state.sessions.filter(live);
+  const all = [
+    ...ordered().map(s => ({ name: nameOf(s), about: `${s.folder}, ${statusText(s).toLowerCase()}`, s, run: () => openChat(s) })),
+    { name: 'New session', icon: 'plus', run: newSession },
+    ...PAGES.map(([id, name, icon]) => ({ name, about: 'Page', icon, run: () => set({ page: id }) })),
+    live1.length > 0 && { name: 'Auto mode for all open sessions', icon: 'check', run: () => change(live1, 'mode', 'auto') },
+    live1.length > 0 && { name: 'Ask first in all open sessions', icon: 'check', run: () => change(live1, 'mode', 'manual') },
+    ...(live1.length ? state.models.filter(m => m !== 'other...').map(m => ({ name: `Use ${m} in all open sessions`, icon: 'check', run: () => change(live1, 'model', m) })) : []),
+    live1.some(busy) && { name: 'Stop everything that works', icon: 'stop', run: () => stop(live1.filter(busy)) },
+    { name: state.away ? 'End away mode' : 'Start away mode', icon: 'moon', run: away },
+  ].filter(Boolean);
+  const words = text.toLowerCase().split(/\s+/).filter(Boolean);
+  const found = all.filter(a => words.every(w => `${a.name} ${a.about || ''}`.toLowerCase().includes(w))).slice(0, 40);
+  const go = a => { end(); a?.run(); };
+  const keys = e => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+    if (step) { e.preventDefault(); const n = Math.max(0, Math.min(found.length - 1, at + step)); setAt(n); el.current.querySelectorAll('li')[n]?.scrollIntoView({ block: 'nearest' }); }
+    if (e.key === 'Enter') { e.preventDefault(); go(found[at]); }
+  };
+  return html`<dialog ref=${el} class="mx-auto mt-[12vh] w-[min(36rem,calc(100vw-2rem))] overflow-hidden rounded-3xl border border-line bg-page p-0 text-ink shadow-2xl backdrop:bg-black/40" onClose=${end} onClick=${e => { if (e.target === el.current) end(); }}>
+    <input type="text" autofocus class="h-14 w-full border-b border-line bg-transparent px-5 placeholder:text-dim" placeholder="Go to a session or do something" aria-label="Go to a session or do something" value=${text} onInput=${e => { setText(e.target.value); setAt(0); }} onKeyDown=${keys} />
+    <ul class="max-h-[50vh] overflow-y-auto p-2">${found.map((a, n) => html`<li><button type="button" class=${cx('flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-soft', n === at && 'bg-soft')} onClick=${() => go(a)}>
+      <span class="flex w-4 justify-center">${a.s ? html`<${Dot} s=${a.s} />` : html`<${Icon} name=${a.icon} c="size-4 text-dim" />`}</span><span class="min-w-0 flex-1 truncate text-sm">${a.name}</span><span class="max-w-56 truncate text-xs text-dim">${a.about}</span></button></li>`)}
+      ${!found.length && html`<li class="p-4 text-sm text-dim">Nothing fits that.</li>`}</ul></dialog>`;
+}
 
 // ---- The other pages ----
 
-const top = (title, button) => h('.top', h('h2', title), button);
-
-const VIEWS = {
-  usage(all) {
-    const span = (text, on) => h('button', { type: 'button', 'aria-pressed': String(week === on), onclick: () => { week = on; go('usage'); } }, text);
-    const share = (n, name, about) => {
-      const fill = h('i');
-      fill.style.width = `${n}%`;
-      return h('li.used', h('span.much', n < 1 ? '<1%' : `${Math.round(n)}%`),
-        h('div', h('.cut-text', name), h('.bar', fill), about && h('p.quiet', about)));
-    };
-    return [
-      top('What used your limit', h('.options', span('Last 5 hours', false), span('Last 7 days', true))),
-      !all.length && h('p.text', 'No session used anything in this time.'),
-      all.map(a => {
-        const rest = a.sessions.slice(12);
-        return h('section.part', all.length > 1 && h('h3', a.account), h('ul',
-          a.sessions.slice(0, 12).map(s => share(s.share, [h('strong', s.folder), ' ', s.title], `${s.open ? 'Open now, ' : ''}${s.model}, ${s.why}`)),
-          rest.length > 0 && share(rest.reduce((n, s) => n + s.share, 0), many(rest.length, 'other session')),
-          a.scripts > 0 && share(a.scripts_share, `${a.scripts} without a name, such as claude -p in scripts`)));
-      }),
-      all.some(a => a.long) && h('p.text', 'To use less, type /compact in a long conversation before you take a break, and /clear when you begin something else.'),
-      h('p.text.quiet', 'Estimated from the conversations on this computer and list prices. Other devices and claude.ai count towards the same limit but are not in here. /usage in Claude Code shows the limit itself.'),
-    ];
-  },
-
-  accounts({ accounts, overriding, keys }) {
-    const newKey = account => dialog(`An API key for the account ${account}`,
-      [field('name', 'Name, for example CLIENT_KEY'), field('value', 'The key', { secret: true })], 'Save and pay with it',
-      form => run({ do: 'save-key', name: form.name.value.trim(), value: form.value.value, account }));
-    const pays = a => {
-      const now = a.pays === 'subscription' ? 'subscription' : a.key ? 'key ' + a.key : a.pays || '';
-      const option = (value, text) => h('option', { value, selected: value === now }, text);
-      return h('select', {
-        'aria-label': `What pays for ${a.name}`,
-        onchange: e => {
-          const v = e.target.value;
-          if (v === 'new') { e.target.value = now; return newKey(a.name); }
-          run({ do: 'pays', account: a.name, how: v === 'subscription' ? v : 'api-key', key: v.startsWith('key ') ? v.slice(4) : null });
-        },
-      }, !now && option('', 'Choose what pays'), option('subscription', 'Pays with its subscription'), option('api-key', 'Pays with ANTHROPIC_API_KEY'),
-      keys.map(k => option('key ' + k, `Pays with the key ${k}`)), option('new', 'Another API key...'));
-    };
-    const add = () => dialog('Add an account', [
-      field('name', 'Name, for example work'),
-      h('div', h('label', { htmlFor: 'how' }, 'What pays'), h('select', { id: 'how' },
-        h('option', { value: '' }, 'A subscription'), h('option', { value: 'key' }, 'An API key'))),
-    ], 'Add account', form => run({ do: 'add-account', name: form.name.value.trim(), apiKey: form.how.value === 'key' }));
-    return [
-      top('Accounts', h('button.act', { type: 'button', onclick: add }, 'Add an account')),
-      overriding && accounts.some(a => !a.pays) && h('p.notice', `${overriding} is set on this computer. Claude Code may use it instead of a subscription, and claude -p always does. Choose what pays for each account.`),
-      h('section.part', accounts.map(a => h('.entry',
-        h('.head', h('h3', a.name), a.login && h('span.quiet', a.login), h('.end', pays(a),
-          a.name !== 'default' && h('button.plain', { type: 'button', onclick: () => run({ do: 'sign-in', name: a.name }) }, 'Sign in'),
-          a.name !== 'default' && h('button.plain.danger', { type: 'button', onclick: () => sure(`Remove the account ${a.name} from sherd? Its login and conversations stay in ${a.dir}.`, 'Remove it', { do: 'remove-account', name: a.name }) }, 'Remove'))),
-        a.name === 'default' ? h('p.quiet', 'Every folder that no other account has') : h('ul',
-          a.folders.map(f => h('li', f, h('button.link', { type: 'button', 'aria-label': `Take ${f} away from ${a.name}`, onclick: () => run({ do: 'use', account: 'default', folder: f }) }, 'Take away'))),
-          h('li', h('button.link', { type: 'button', onclick: () => folders(`Which folder uses ${a.name}?`, folder => run({ do: 'use', account: a.name, folder })) }, 'Add a folder')))))),
-      h('p.text.quiet', 'An account is used in its folders and everything below them. Conversations that exist already stay with the account they were made with.'),
-      h('p.text.quiet', 'With a subscription, Claude Code does not get ANTHROPIC_API_KEY, but Bash commands still do. A saved key is only for Claude Code: Bash commands do not get it, PowerShell commands can see it.'),
-    ];
-  },
-
-  keys({ keys }) {
-    const save = name => dialog(name ? `A new value for ${name}` : 'Save a key', [
-      !name && field('name', 'Name, for example STRIPE_KEY'), field('value', 'The key, password or passphrase', { secret: true }),
-      h('p.quiet', 'It is encrypted on this computer and never shown again.'),
-    ], 'Save', form => {
-      const wanted = name || form.name.value.trim();
-      if (!name && keys.some(k => k.name === wanted)) { note(`There is a key ${wanted} already. Use Replace instead.`, true); return false; }
-      return run({ do: 'save-key', name: wanted, value: form.value.value });
-    });
-    return [
-      top('Keys', h('button.act', { type: 'button', onclick: () => save() }, 'Save a key')),
-      !keys.length && h('p.text', 'No keys saved yet. You can save one here, or tell Claude what you want done: it asks for the key in a window of its own.'),
-      h('section.part', keys.map(k => h('.entry',
-        h('.head', h('h3', k.name), k.error && h('span.warn', k.error), !k.hidden && !k.error && h('span.quiet', 'a setting, shown in output'), h('.end',
-          h('button.plain', { type: 'button', onclick: () => save(k.name) }, 'Replace'),
-          h('button.plain.danger', { type: 'button', onclick: () => sure(`Delete ${k.name}? It cannot be brought back.`, 'Delete it', { do: 'remove-key', name: k.name }) }, 'Delete'))),
-        k.places.length ? h('ul', k.places.map(p => h('li', p.name, h('button.link', { type: 'button', 'aria-label': `Do not allow ${k.name} in ${p.name}`, onclick: () => run({ do: 'disallow', name: k.name, project: p.id }) }, 'Take away')))) : h('p.quiet', 'Not used by any project yet')))),
-      h('p.text.quiet', 'Claude uses these by name and does not see them. Each project has to ask you once before it can use one. This protects from accidents, not from a session that sets out to steal a key.'),
-    ];
-  },
-
-  history({ accounts, options }) {
-    const keep = o => o.deletes
-      ? sure(`Claude Code would delete ${many(o.deletes, 'conversation')} the next time it starts. Go on?`, 'Delete them', { do: 'keep', days: o.days })
-      : run({ do: 'keep', days: o.days });
-    return [
-      top('How long conversations are kept'),
-      accounts.map(({ name, kept }) => h('section.part', accounts.length > 1 && h('h3', kept.account),
-        h('p.text', 'Claude Code deletes a conversation ', h('strong', name), ` after it was last used${kept.undecided ? ', its default' : ''}. All of them take ${size(kept.bytes)} now.`),
-        kept.soon.length > 0 && h('.entry', h('h3.warn', `${many(kept.soon.length, 'conversation')} will be deleted within a week`),
-          h('ul', kept.soon.slice(0, 12).map(t => h('li', t)), kept.soon.length > 12 && h('li.quiet', `and ${kept.soon.length - 12} more`))))),
-      h('div', h('span.label', 'Keep them for'), h('.options', options.map(o => h('button', {
-        type: 'button', 'aria-pressed': String(accounts.every(a => a.kept.days === o.days)), onclick: () => keep(o),
-      }, o.name)))),
-    ];
-  },
-};
-
-async function load(name) {
-  const what = name === 'usage' && week ? 'week' : name;
-  try {
-    cache[what] = await read(what);
-  } catch (e) {
-    return note(e.message, true);
-  }
-  if (page === name && (name !== 'usage' || what === (week ? 'week' : 'usage'))) show(name, cache[what]);
+/** Reads what a page shows, and reads it again when `again` is called. */
+function useData(what) {
+  const [data, setData] = useState(null);
+  const now = useRef(what);
+  now.current = what;
+  const again = () => read(what).then(d => { if (now.current === what) setData([what, d]); }, e => note(e.message, true));
+  useEffect(() => { again(); }, [what]);
+  return [data?.[0] === what ? data[1] : null, again];
 }
 
-const show = (name, content) => $('main').replaceChildren(...VIEWS[name](content).flat(3).filter(Boolean));
+const Page = ({ title, about, action, children }) => html`<div class="mx-auto w-full max-w-4xl px-4 py-6 pb-28 md:px-8 md:py-8"><div class="mb-6 flex flex-wrap items-start gap-3"><div class="min-w-60 flex-1"><h1 class="text-2xl font-semibold tracking-tight">${title}</h1>${about && html`<p class="mt-1 text-dim">${about}</p>`}</div>${action}</div>${children}</div>`;
+const Reading = () => html`<p class="text-dim">Reading...</p>`;
 
-function go(name) {
-  page = name;
-  $('note').hidden = true;
-  history.replaceState(null, '', '#' + name);
-  $('nav').replaceChildren(...Object.entries(PAGES).map(([id, text]) =>
-    h('button', { type: 'button', 'aria-current': id === name ? 'page' : null, onclick: () => go(id) }, text)));
-  if (name === 'sessions') return showSessions();
-  const known = cache[name === 'usage' && week ? 'week' : name];
-  if (known) show(name, known);
-  else $('main').replaceChildren(h('h2', PAGES[name]), h('p.quiet', 'Reading...'));
-  load(name);
+const LIMITS = { five_hour: '5 hours', seven_day: '7 days', seven_day_opus: '7 days, Opus', seven_day_sonnet: '7 days, Sonnet' };
+const limitsOf = l => Object.entries(l.limits || {}).filter(([, v]) => typeof v?.used_percentage === 'number');
+
+function Bar({ value, c = 'bg-ink' }) {
+  return html`<div class="h-1.5 overflow-hidden rounded-full bg-soft"><div class=${cx('h-full rounded-full', c)} style=${{ width: `${Math.max(1, Math.min(100, value))}%` }} /></div>`;
+}
+const hot = n => n >= 90 ? 'bg-bad' : n >= 70 ? 'bg-need' : 'bg-ink';
+
+function Usage() {
+  const [week, setWeek] = useState(false);
+  const [data] = useData(week ? 'week' : 'usage');
+  const limits = state.limits.filter(l => limitsOf(l).length);
+  const tab = (name, on) => html`<button type="button" aria-pressed=${String(week === on)} class=${cx('btn btn-sm', week === on && 'btn-main')} onClick=${() => setWeek(on)}>${name}</button>`;
+  return html`<${Page} title="Usage" about="How much is left, and which sessions used it">
+    ${limits.map(l => html`${limits.length > 1 && html`<h2 class="mb-2 font-semibold">${l.account}</h2>`}<div class="mb-6 grid gap-4 sm:grid-cols-2">${limitsOf(l).map(([id, v]) => html`<div class="card space-y-3 p-5">
+      <div class="flex items-baseline justify-between"><span class="text-sm text-dim">${LIMITS[id] || id.replace(/_/g, ' ')}</span><span class="text-xs text-dim">starts again in ${until(v.resets_at)}</span></div>
+      <div class="text-3xl font-semibold tracking-tight">${Math.round(100 - v.used_percentage)}% <span class="text-base font-normal text-dim">left</span></div><${Bar} value=${v.used_percentage} c=${hot(v.used_percentage)} /></div>`)}</div>`)}
+    ${!limits.length && html`<p class="mb-6 rounded-2xl bg-soft px-4 py-3 text-sm">What is left of your limit shows up here once a session with the status line of sherd has got an answer. sherd install sets it up.</p>`}
+    <div class="mb-3 flex items-center gap-2"><h2 class="flex-1 font-semibold">What used it</h2>${tab('Last 5 hours', false)}${tab('Last 7 days', true)}</div>
+    ${!data ? html`<${Reading} />` : html`
+      ${!data.length && html`<p class="text-dim">No session used anything in this time.</p>`}
+      ${data.map(a => html`${data.length > 1 && html`<h3 class="mt-4 mb-2 text-sm font-medium">${a.account}</h3>`}<ul class="card divide-y divide-line">${a.sessions.slice(0, 15).map(u => {
+        const s = state.sessions.find(s => s.session === u.id);
+        return html`<li class="flex items-center gap-4 px-4 py-3"><span class="w-11 text-right font-semibold tabular-nums">${u.share < 1 ? '<1' : Math.round(u.share)}%</span>
+          <div class="min-w-0 flex-1 space-y-1.5"><div class="truncate"><span class="font-medium">${u.title}</span> <span class="text-sm text-dim">${u.folder}</span></div><${Bar} value=${u.share} /><div class="text-xs text-dim">${u.model}, ${u.why}</div></div>
+          ${s && live(s) && !s.waiting && html`<button type="button" class="btn btn-sm hidden sm:inline-flex" title="Makes the conversation shorter, so that every answer uses less" onClick=${async () => { if (await send([s], '/compact')) note('Compacting. The next answers use less.'); }}>Compact</button>`}
+          ${s && html`<button type="button" class="btn btn-sm" onClick=${() => openChat(s)}>Open</button>`}</li>`;
+      })}${(a.sessions.length > 15 || a.scripts > 0) && html`<li class="px-4 py-3 text-sm text-dim">${[a.sessions.length > 15 && many(a.sessions.length - 15, 'more session'), a.scripts > 0 && `${a.scripts} without a name, such as claude -p in scripts (${Math.round(a.scripts_share)}%)`].filter(Boolean).join(' and ')}</li>`}</ul>`)}
+      <p class="mt-4 text-sm text-dim">Shares are estimated from the conversations on this computer. Other devices and claude.ai count towards the same limit but are not in here.</p>`}<//>`;
+}
+
+function Accounts() {
+  const [data, again] = useData('accounts');
+  const act = async (job, quiet) => { const ok = await run(job, quiet); if (ok) again(); return ok; };
+  const newKey = account => set({ dialog: { title: `An API key for ${account}`, button: 'Save and pay with it', fields: [{ id: 'name', label: 'Name', hint: 'CLIENT_KEY' }, { id: 'value', label: 'The key', secret: true }],
+    run: f => act({ do: 'save-key', name: f.name.trim(), value: f.value, account }) } });
+  const add = () => set({ dialog: { title: 'Add an account', button: 'Add account', fields: [{ id: 'name', label: 'Name', hint: 'work' }, { id: 'how', label: 'What pays', options: [['', 'A subscription'], ['key', 'An API key']] }],
+    run: f => act({ do: 'add-account', name: f.name.trim(), apiKey: f.how === 'key' }) } });
+  const pays = a => {
+    const now = a.pays === 'subscription' ? 'subscription' : a.key ? 'key ' + a.key : a.pays || '';
+    const options = [!now && ['', 'Choose what pays'], ['subscription', 'Subscription'], ['api-key', 'ANTHROPIC_API_KEY'], ...data.keys.map(k => ['key ' + k, `Key ${k}`]), ['new', 'Another API key...']].filter(Boolean);
+    return html`<select class="field w-auto" aria-label=${`What pays for ${a.name}`} value=${now} onChange=${e => {
+      const v = e.target.value;
+      e.target.value = now;
+      if (v === 'new') return newKey(a.name);
+      act({ do: 'pays', account: a.name, how: v === 'subscription' ? v : 'api-key', key: v.startsWith('key ') ? v.slice(4) : null });
+    }}>${options.map(([v, t]) => html`<option value=${v} selected=${v === now}>${t}</option>`)}</select>`;
+  };
+  return html`<${Page} title="Accounts" about="Which Claude account your projects use, and what pays for it" action=${html`<button type="button" class="btn btn-main" onClick=${add}><${Icon} name="plus" /> Add account</button>`}>
+    ${!data ? html`<${Reading} />` : html`
+      ${data.overriding && data.accounts.some(a => !a.pays) && html`<p class="mb-4 rounded-2xl border border-need/40 bg-need/5 px-4 py-3 text-sm">${data.overriding} is set on this computer. Claude Code may use it instead of a subscription, and claude -p always does. Choose what pays for each account.</p>`}
+      <div class="space-y-4">${data.accounts.map(a => html`<section class="card p-5"><div class="flex flex-wrap items-center gap-3"><div class="min-w-40 flex-1"><h2 class="font-semibold">${a.name}</h2><p class="text-sm text-dim">${a.login || 'Not signed in'}</p></div>${pays(a)}
+          ${a.name !== 'default' && html`<button type="button" class="btn" onClick=${() => act({ do: 'sign-in', name: a.name })}>Sign in</button>
+            <button type="button" class="btn btn-bad" onClick=${() => sure(`Remove ${a.name}?`, `Its login and conversations stay in ${a.dir}.`, 'Remove', () => act({ do: 'remove-account', name: a.name }))}>Remove</button>`}</div>
+        ${a.name === 'default' ? html`<p class="mt-3 text-sm text-dim">Used in every folder that no other account has.</p>` : html`<ul class="mt-4 space-y-1">${a.folders.map(f => html`<li class="flex items-center gap-2 rounded-xl bg-soft py-1 pr-1 pl-3 text-sm"><span class="min-w-0 flex-1 truncate">${f}</span><button type="button" class="icon" aria-label=${`Take ${f} away from ${a.name}`} onClick=${() => act({ do: 'use', account: 'default', folder: f })}><${Icon} name="x" /></button></li>`)}
+          <li><button type="button" class="btn btn-sm mt-1" onClick=${() => chooseFolder(`Which folder uses ${a.name}?`, folder => act({ do: 'use', account: a.name, folder }))}><${Icon} name="plus" /> Add a folder</button></li></ul>`}</section>`)}</div>
+      <p class="mt-4 text-sm text-dim">An account is used in its folders and everything below them. Existing conversations stay with the account they were made with.</p>`}<//>`;
+}
+
+function Keys() {
+  const [data, again] = useData('keys');
+  const act = async job => { const ok = await run(job); if (ok) again(); return ok; };
+  const save = name => set({ dialog: { title: name ? `A new value for ${name}` : 'Save a key', about: 'It is encrypted on this computer and never shown again.', button: 'Save',
+    fields: [!name && { id: 'name', label: 'Name', hint: 'STRIPE_KEY' }, { id: 'value', label: 'The key, password or passphrase', secret: true }].filter(Boolean),
+    run: f => {
+      const wanted = name || f.name.trim();
+      if (!name && data.keys.some(k => k.name === wanted)) { note(`There is a key ${wanted} already. Use Replace instead.`, true); return false; }
+      return act({ do: 'save-key', name: wanted, value: f.value });
+    } } });
+  return html`<${Page} title="Keys" about="Claude uses these by name and never sees them" action=${html`<button type="button" class="btn btn-main" onClick=${() => save()}><${Icon} name="plus" /> Save a key</button>`}>
+    ${!data ? html`<${Reading} />` : html`
+      ${!data.keys.length && html`<p class="py-12 text-center text-dim">No keys saved yet. Save one here, or tell Claude what you want done: it asks for the key in a window of its own.</p>`}
+      <div class="space-y-3">${data.keys.map(k => html`<section class="card p-4"><div class="flex flex-wrap items-center gap-2"><div class="min-w-40 flex-1"><h2 class="font-mono text-sm font-medium">${k.name}</h2><p class=${cx('text-sm', k.error ? 'text-bad' : 'text-dim')}>${k.error || (!k.hidden ? 'A setting, shown in output' : k.places.length ? `Used by ${many(k.places.length, 'project')}` : 'Not used by any project yet')}</p></div>
+          <button type="button" class="btn btn-sm" onClick=${() => save(k.name)}>Replace</button><button type="button" class="btn btn-sm btn-bad" onClick=${() => sure(`Delete ${k.name}?`, 'It cannot be brought back.', 'Delete', () => act({ do: 'remove-key', name: k.name }))}>Delete</button></div>
+        ${k.places.length > 0 && html`<div class="mt-3 flex flex-wrap gap-1.5">${k.places.map(p => html`<span class="flex items-center rounded-full bg-soft pl-3 text-sm">${p.name}<button type="button" class="icon size-7" aria-label=${`Do not allow ${k.name} in ${p.name}`} onClick=${() => act({ do: 'disallow', name: k.name, project: p.id })}><${Icon} name="x" c="size-3.5" /></button></span>`)}</div>`}</section>`)}</div>
+      <p class="mt-4 text-sm text-dim">Each project has to ask you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p>`}<//>`;
+}
+
+function History() {
+  const [data, again] = useData('history');
+  const keep = async o => {
+    const go = async () => { const ok = await run({ do: 'keep', days: o.days }); if (ok) again(); return ok; };
+    if (o.deletes) sure(`Delete ${many(o.deletes, 'conversation')}?`, 'Claude Code would delete them the next time it starts.', 'Delete them', go);
+    else go();
+  };
+  return html`<${Page} title="History" about="Claude Code deletes old conversations. Choose how long to keep them.">
+    ${!data ? html`<${Reading} />` : html`<div class="flex flex-wrap gap-2">${data.options.map(o => { const on = data.accounts.every(a => a.kept.days === o.days); return html`<button type="button" aria-pressed=${String(on)} class=${cx('btn', on && 'btn-main')} onClick=${() => keep(o)}>${o.name}</button>`; })}</div>
+      ${data.accounts.map(({ name, kept }) => html`<section class="card mt-5 p-5">${data.accounts.length > 1 && html`<h2 class="mb-1 font-semibold">${kept.account}</h2>`}<p>Kept for <strong>${name}</strong> after you last used them${kept.undecided ? ', the default of Claude Code' : ''}. All of them take ${size(kept.bytes)}.</p>
+        ${kept.soon.length > 0 && html`<p class="mt-4 text-sm font-medium text-need">${many(kept.soon.length, 'conversation')} will be deleted within a week</p><ul class="mt-1 space-y-0.5 text-sm text-dim">${kept.soon.slice(0, 12).map(t => html`<li class="truncate">${t}</li>`)}${kept.soon.length > 12 && html`<li>and ${kept.soon.length - 12} more</li>`}</ul>`}</section>`)}`}<//>`;
+}
+
+// ---- The frame ----
+
+function Limits() {
+  const l = state.limits.find(l => limitsOf(l).length);
+  return l && html`<button type="button" class="w-full space-y-2.5 rounded-xl px-3 py-2 text-left hover:bg-soft" onClick=${() => set({ page: 'usage' })}>${limitsOf(l).slice(0, 2).map(([id, v]) => html`<div class="space-y-1"><div class="flex justify-between text-xs text-dim"><span>${LIMITS[id] || id}</span><span>${Math.round(100 - v.used_percentage)}% left</span></div><${Bar} value=${v.used_percentage} c=${hot(v.used_percentage)} /></div>`)}</button>`;
+}
+
+const Logo = () => html`<svg viewBox="0 0 32 32" class="size-6" aria-hidden="true"><path class="fill-ink" d="M3 7 17 3l-3 11 4 14L6 25z" /><path class="fill-need" d="m20 4 9 5-3 17-6 2-3-14z" /></svg>`;
+
+function App() {
+  const [, again] = useState(0);
+  draw = () => again(n => n + 1);
+  useEffect(() => {
+    const keys = e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && state && !ui.dialog) { e.preventDefault(); set({ palette: !ui.palette }); }
+      if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && ui.page === 'chats' && state) {
+        e.preventDefault();
+        const all = ordered();
+        const n = all.findIndex(s => keyOf(s) === ui.session) + (e.key === 'ArrowDown' ? 1 : -1);
+        if (all[n]) openChat(all[n]);
+      }
+    };
+    document.addEventListener('keydown', keys);
+    const clock = setInterval(draw, 30000);
+    return () => { document.removeEventListener('keydown', keys); clearInterval(clock); };
+  }, []);
+  useEffect(() => { if (token) history.replaceState(null, '', '#' + ui.page); }, [ui.page]);
+  if (over) return html`<div class="flex h-dvh flex-col items-center justify-center gap-3 p-6 text-center"><${Logo} /><h1 class="text-xl font-semibold">${over[0]}</h1><p class="text-dim">${over[1]}</p><code class="rounded-xl bg-soft px-4 py-2 font-mono">sherd ui</code></div>`;
+  if (!state) return html`<div class="flex h-dvh items-center justify-center text-dim">Reading...</div>`;
+  const needs = state.sessions.filter(s => s.group === 'needs').length;
+  const link = ([id, name, icon], small) => html`<button type="button" aria-current=${ui.page === id ? 'page' : null} class=${cx(small ? 'relative flex flex-1 flex-col items-center gap-0.5 py-2 text-[.68rem]' : 'flex h-9 w-full items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', ui.page === id ? cx('font-medium text-ink', !small && 'bg-soft') : 'text-dim')} onClick=${() => set({ page: id })}>
+    <${Icon} name=${icon} c=${small ? 'size-5' : 'size-4'} /><span class=${small ? '' : 'flex-1 text-left'}>${name}</span>${id === 'chats' && needs > 0 && html`<span class=${cx('rounded-full bg-need px-1.5 text-xs font-medium text-page', small && 'absolute top-1 left-1/2 ml-1.5')}>${needs}</span>`}</button>`;
+  const View = { overview: Overview, chats: Chats, usage: Usage, accounts: Accounts, keys: Keys, history: History }[ui.page];
+  return html`<div class="flex h-dvh">
+    <aside class="hidden w-56 shrink-0 flex-col gap-1 border-r border-line bg-side p-3 md:flex">
+      <div class="flex items-center gap-2 px-2 py-2 text-lg font-semibold tracking-tight"><${Logo} />sherd</div>
+      <button type="button" class="mb-2 flex h-9 items-center gap-2.5 rounded-xl border border-line bg-page px-3 text-sm text-dim hover:text-ink" onClick=${() => set({ palette: true })}><${Icon} name="search" /><span class="flex-1 text-left">Search</span><kbd class="font-sans text-xs">${navigator.platform.startsWith('Mac') ? '⌘K' : 'Ctrl K'}</kbd></button>
+      <nav aria-label="Pages" class="space-y-0.5">${PAGES.map(p => link(p))}</nav><span class="flex-1" />
+      <${Limits} />
+      <button type="button" class=${cx('flex h-9 items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', state.away ? 'bg-busy/10 font-medium text-busy' : 'text-dim')} onClick=${away}><${Icon} name="moon" />${state.away ? "I'm back" : 'Away mode'}</button></aside>
+    <main class="flex min-w-0 flex-1 flex-col overflow-y-auto pb-14 md:pb-0" key=${ui.page}><${View} /></main>
+    <nav aria-label="Pages" class=${cx('fixed inset-x-0 bottom-0 z-10 border-t border-line bg-page md:hidden', ui.page === 'chats' && ui.session ? 'flex' : 'flex')}>${PAGES.map(p => link(p, true))}</nav>
+    <${Dialog} key=${ui.dialog?.title || 'body'} />${ui.palette && html`<${Palette} />`}
+    <${Toasts} />
+  </div>`;
+}
+
+/** In a popover, because a dialog covers everything else. */
+function Toasts() {
+  const el = useRef();
+  useLayoutEffect(() => {
+    if (el.current.matches(':popover-open')) el.current.hidePopover();
+    if (ui.notes.length) el.current.showPopover();
+  }, [ui.notes]);
+  return html`<div ref=${el} popover="manual" role="status" class="inset-auto top-3 left-1/2 m-0 -translate-x-1/2 w-[min(24rem,calc(100vw-2rem))] space-y-2 bg-transparent p-0">${ui.notes.map(n => html`<div key=${n.id} class=${cx('flex items-start gap-3 rounded-2xl border bg-page px-4 py-3 text-sm text-ink shadow-xl', n.bad ? 'border-bad/50' : 'border-line')}><span class="flex-1 [overflow-wrap:anywhere]">${n.text}</span><button type="button" class="icon -my-1.5 -mr-2" aria-label="Close" onClick=${() => set({ notes: ui.notes.filter(x => x !== n) })}><${Icon} name="x" c="size-3.5" /></button></div>`)}</div>`;
 }
 
 async function start() {
   const code = location.hash.slice(1);
+  if (PAGES.some(p => p[0] === code)) ui.page = code;
+  const show = () => render(html`<${App} />`, document.getElementById('app'));
   if (/^[0-9a-f]{64}$/.test(code)) {
     history.replaceState(null, '', '/');
     const answer = await fetch('/enter', { method: 'POST', body: code });
     if (answer.ok) sessionStorage.setItem('sherd', (await answer.json()).token);
-    else return ended('This address was used already', 'It works once. To open the page again, type this in a terminal:');
+    else over = ['This address was used already', 'It works once. To open the page again, type this in a terminal:'];
   }
-  token = sessionStorage.getItem('sherd') || '';
-  if (!token) return ended('Open this page with sherd', 'It has to be started from a terminal:');
-  $('dialog').addEventListener('close', () => { document.body.append($('note')); $('dialog').replaceChildren(); });
-  $('dialog').addEventListener('click', e => { if (e.target === $('dialog')) $('dialog').close(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && sheet) { sheet = false; if (page === 'sessions') showSessions(); } });
-  setInterval(() => { if (page === 'sessions' && state && !$('dialog').open) showSessions(); }, 30000);
-  go(PAGES[code] ? code : 'sessions');
-  if (!state && page === 'sessions') $('main').replaceChildren(h('p.quiet', 'Reading...'));
-  listen();
+  if (!over) {
+    token = sessionStorage.getItem('sherd') || '';
+    if (!token) over = ['Open this page with sherd', 'It has to be started from a terminal:'];
+  }
+  show();
+  if (!over) listen();
 }
 start();

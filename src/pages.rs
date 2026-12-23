@@ -85,6 +85,8 @@ enum Act {
     Back,
 }
 
+// There are only a few of them at a time.
+#[allow(clippy::large_enum_variant)]
 enum Item {
     Text(Line),
     /// The line, what Enter does in words, and what it does.
@@ -740,6 +742,7 @@ pub mod tests {
     pub fn example(tab: Tab) -> Pages {
         let mut pages = Pages { tab, ..Default::default() };
         let share = |share, folder: &str, title: &str, open, why: &str| usage::Share {
+            id: String::new(),
             share,
             folder: folder.into(),
             title: title.into(),
