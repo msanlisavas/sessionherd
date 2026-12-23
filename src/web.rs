@@ -4,7 +4,7 @@
 use crate::{
     accounts, asks, bulk,
     chat::{self, Want},
-    claude, deputy, diff, find, groups, install,
+    claude, deputy, diff, files, find, groups, install,
     jobs::Job,
     keep, keys, limits, paths,
     record::{Record, Status},
@@ -32,7 +32,7 @@ const TICK: &str = include_str!("web/tick.js");
 const PREACT: &str = include_str!("web/preact.js");
 
 /// Nothing from elsewhere, no text that turns into a script, and no other page around this one.
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const HEAD_LIMIT: u64 = 16 * 1024;
 const BODY_LIMIT: usize = 256 * 1024;
 /// More connections than one person's pages need are closed at once.
@@ -82,7 +82,8 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &TcpStream) -> Option<Request> {
+/// Only whoever has the token may send a whole file.
+fn read_request(stream: &TcpStream, token: &str) -> Option<Request> {
     let mut reader = BufReader::new(stream.take(HEAD_LIMIT));
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -106,9 +107,13 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
             "host" => r.host = value.into(),
             "origin" => r.origin = Some(value.into()),
             "x-sherd" => r.token = value.into(),
-            "content-length" => length = value.parse().ok().filter(|n| *n <= BODY_LIMIT)?,
+            "content-length" => length = value.parse().ok()?,
             _ => {}
         }
+    }
+    let file = r.method == "POST" && r.path.starts_with("/file?") && equal(&r.token, token);
+    if length > if file { files::LIMIT } else { BODY_LIMIT } {
+        return None;
     }
     r.body = vec![0; length];
     reader.get_mut().set_limit(length as u64);
@@ -146,7 +151,7 @@ impl Server {
     fn serve(&self, stream: &TcpStream) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-        let Some(r) = read_request(stream) else {
+        let Some(r) = read_request(stream, &self.token) else {
             return reply(stream, "400 Bad Request", "text/plain", "");
         };
         if !self.is_ours(&r) {
@@ -182,6 +187,14 @@ impl Server {
                 Some(value) => reply_json(stream, "200 OK", value),
                 None => reply(stream, "404 Not Found", "text/plain", ""),
             },
+            ("POST", "/file") => {
+                let name = query.strip_prefix("name=").map(unescape).unwrap_or_default();
+                let value = match files::add(&name, &r.body) {
+                    Ok(path) => json!({"path": path}),
+                    Err(e) => json!({"error": format!("{name} cannot be kept: {e}")}),
+                };
+                reply_json(stream, "200 OK", value)
+            }
             ("POST", "/do") => {
                 let mut updated = false;
                 let result = match serde_json::from_slice::<Job>(&r.body) {

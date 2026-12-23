@@ -1,5 +1,6 @@
 //! One JSON file per tab: everything needed to bring the session back.
 use crate::{
+    files,
     limits::Reached,
     names,
     paths::{self, now_ms},
@@ -131,7 +132,7 @@ impl Record {
         [self.name.as_str(), self.first_prompt.as_str(), id]
             .into_iter()
             .find(|s| !s.is_empty())
-            .map(|s| paths::short(s, 48))
+            .map(|s| paths::short(&files::named(s), 48))
             .unwrap_or_default()
     }
 
