@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.3.4 - 2026-12-23
+
+- Fixed: a session that had moved to another folder could look empty on the page, and could not be restarted or get messages, because Claude Code had named a file that does not exist. The conversation itself was never touched
+
 ## 0.3.3 - 2026-12-23
 
 - Rename sessions on the page: with the pencil in the list of chats and next to the name, in the menu of a session, or by writing `/rename new name`. Also as `sherd rename`. The session is not restarted

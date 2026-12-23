@@ -1439,3 +1439,40 @@ fn records_after_start(w: &mut World, id: &str) -> String {
     w.ready("a", 1);
     records(&w.root)[0]["tab"].as_str().unwrap().to_string()
 }
+
+#[test]
+fn a_conversation_is_found_when_claude_names_the_wrong_file() {
+    let mut w = World::new("moved");
+    w.start("a", &["run"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt go");
+    w.tell("a", "stop Done.");
+    let r = records(&w.root).remove(0);
+    let (tab, id) = (r["tab"].as_str().unwrap().to_string(), r["session_id"].as_str().unwrap().to_string());
+    conversation(
+        &w,
+        &id,
+        &[json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Here"}]}})],
+    );
+    let path = w.root.join("state").join("tabs").join(format!("{tab}.json"));
+    let wrong = w.root.join("claude").join("projects").join("elsewhere").join(format!("{id}.jsonl"));
+    let mislead = || {
+        let mut r: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        r["transcript"] = wrong.to_string_lossy().into();
+        fs::write(&path, r.to_string()).unwrap();
+    };
+    mislead();
+    let mut page = Page::new(&w);
+    page.enter();
+    let chat = page.ask(&format!("GET /data?chat={tab}"), Value::Null);
+    assert_eq!(chat["items"][1]["text"], "Here", "{chat}");
+
+    page.run(json!({"do": "send", "tabs": [tab], "message": "go on", "now": true}));
+    w.ready("a", 2);
+    assert_eq!(w.launches("a")[1][..2], ["--resume".to_string(), id], "the conversation goes on");
+
+    mislead();
+    w.tell("a", "stop Done.");
+    let noted = records(&w.root)[0]["transcript"].as_str().unwrap().to_string();
+    assert!(Path::new(&noted).is_file(), "the next event repairs it: {noted}");
+}

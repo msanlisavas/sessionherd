@@ -1,6 +1,6 @@
 //! A conversation as the browser page shows it, read in parts from the file Claude Code keeps.
 use crate::{
-    closed, flags,
+    claude, closed, flags,
     record::{self, Record},
 };
 use serde::Serialize;
@@ -219,10 +219,7 @@ pub fn file_of(tab: &str) -> Option<PathBuf> {
     } else {
         let known = tab.len() == 8 && tab.bytes().all(|b| b.is_ascii_hexdigit());
         let r: Record = known.then(|| record::load(tab)).flatten()?;
-        if !r.transcript.is_empty() && r.transcript.contains(&r.session_id) {
-            return Some(r.transcript.into());
-        }
-        r.session_id
+        return claude::file_of(&r);
     };
     let is_it = |p: &PathBuf| p.file_stem().is_some_and(|s| s == session.as_str());
     closed::files().into_iter().map(|(path, _)| path).find(is_it)
