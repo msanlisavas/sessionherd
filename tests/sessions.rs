@@ -1157,6 +1157,34 @@ impl Drop for Page {
 }
 
 #[test]
+fn the_page_takes_files() {
+    let mut w = World::new("page-files");
+    start_quick(&mut w, "a");
+    let mut page = Page::new(&w);
+    let big = "x".repeat(300_000);
+    let post = "POST /file?name=..%2Fshot%20%C3%B6.png";
+    // Without the token not even a small one, and a large one is not read at all.
+    let host = format!("Host: 127.0.0.1:{}\r\n", page.port);
+    assert_eq!(page.raw(post, &host, "x").0, 403);
+    assert!(!w.root.join("state").join("files").exists());
+    page.enter();
+    let (code, text) = page.raw(post, &page.headers(), &big);
+    assert_eq!(code, 200);
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    let path = answer["path"].as_str().unwrap();
+    assert!(path.ends_with("/shot ö.png") && Path::new(path).starts_with(w.root.join("state").join("files")));
+    assert_eq!(fs::read_to_string(path).unwrap(), big);
+
+    // It reaches Claude Code in one piece.
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let tab = w.session()["tab"].as_str().unwrap().to_string();
+    let message = format!("look at this\n@\"{path}\"");
+    page.run(json!({"do": "send", "tabs": [tab], "message": message, "now": true}));
+    w.ready("a", 2);
+    assert_eq!(w.launches("a")[1].last().unwrap(), &message);
+}
+
+#[test]
 fn only_the_page_that_was_opened_gets_in() {
     let w = World::new("page-door");
     let mut page = Page::new(&w);

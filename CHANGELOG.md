@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.1 - 2026-12-23
+
+- Files and pictures on the page: drop them on a session, paste a screenshot, or use the paper clip. Claude reads them without asking for permission
+
 ## 0.4.0 - 2026-12-23
 
 - At a usage limit, sessions can go on by themselves after the reset, or go on with another account of yours, conversation included. Both are off until you choose them: on the page under Accounts, or with `sherd account limit`

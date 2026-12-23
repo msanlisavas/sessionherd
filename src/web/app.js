@@ -210,6 +210,7 @@ const rename = s => set({ palette: false, dialog: {
 } });
 
 async function send(list, text, more = {}) {
+  if (!ready()) return false;
   // The same as in Claude Code, but nothing has to restart for it.
   const name = list.length === 1 && text?.match(/^\/rename\s+(\S.*)$/s)?.[1];
   if (name) return await run({ do: 'rename', tab: list[0].tab, name }) !== null;
@@ -281,6 +282,8 @@ const expect = () => { expected = { known: new Set(state.sessions.filter(live).m
 // ---- Small parts ----
 
 const ICONS = {
+  clip: ['m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48'],
+  file: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z', 'M14 2v5h6'],
   grid: ['M3 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM14 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM14 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM3 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'],
   chat: ['M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z'],
   gauge: ['m12 14 4-4', 'M3.34 19a10 10 0 1 1 17.32 0'],
@@ -322,7 +325,7 @@ const statusText = s => ({
 /** What a session does or said last. */
 function glance(s) {
   const now = busy(s) && s.doing;
-  if (now) return now.kind === 'tool' ? toolTitle(now.name, now.input).filter(Boolean).join(' ') : now.kind === 'you' ? `You: ${now.text}` : now.text;
+  if (now) return now.kind === 'tool' ? toolTitle(now.name, now.input).filter(Boolean).join(' ') : now.kind === 'you' ? `You: ${plainText(now.text)}` : now.text;
   return (s.message || '').trim();
 }
 
@@ -382,15 +385,94 @@ function Settings({ list, up, use }) {
       items=${state.efforts.map(e => ({ name: e[0].toUpperCase() + e.slice(1), on: effort === e, run: () => pick('effort', e) }))} />`;
 }
 
-/** Grows with its text. Enter sends, Shift+Enter begins a line. */
-function Box({ value, onInput, onSend, placeholder, label, focus, rows = 1, id }) {
+/** Grows with its text. Enter sends, Shift+Enter begins a line. With `files` it takes files too. */
+function Box({ value, onInput, onSend, placeholder, label, focus, rows = 1, id, files }) {
   const el = useRef();
+  const add = useFiles(value, onInput);
+  const has = files ? filesIn(value) : [];
+  const paste = e => {
+    // Office gives its text as a picture too.
+    if (!files || !e.clipboardData.files.length || e.clipboardData.types.includes('text/plain')) return;
+    e.preventDefault();
+    add([...e.clipboardData.files]);
+  };
   useLayoutEffect(() => { el.current.style.height = 'auto'; el.current.style.height = `${Math.min(el.current.scrollHeight, 260)}px`; }, [value]);
   useEffect(() => { if (focus && matchMedia('(min-width: 768px)').matches) el.current.focus(); }, [focus]);
-  return html`<textarea ref=${el} id=${id} rows=${rows} value=${value} placeholder=${placeholder} aria-label=${label || placeholder}
-    class="block w-full resize-none bg-transparent leading-relaxed placeholder:text-dim" onInput=${e => onInput(e.target.value)}
+  return html`${has.length > 0 && html`<div class="mb-2"><${Files} text=${value} remove=${f => onInput(withFiles(wordsOf(value), has.filter(h => h.path !== f.path)))} /></div>`}
+    <textarea ref=${el} id=${id} rows=${rows} value=${files ? wordsOf(value) : value} data-box=${files ? '' : null} onPaste=${paste} onfiles=${e => add(e.detail)} placeholder=${placeholder} aria-label=${label || placeholder}
+    class="block w-full resize-none bg-transparent leading-relaxed placeholder:text-dim" onInput=${e => onInput(files ? withFiles(e.target.value, has) : e.target.value)}
     onKeyDown=${e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); onSend(); } }} />`;
 }
+
+// ---- Files ----
+
+/** A file that sherd keeps for Claude. It stands in the text as @"path", and is shown as its name. */
+const FILE = /[\n ]?@"([^"\n]*[\\/]files[\\/][0-9a-f]{16}[\\/]([^"\n\\/]+))"/g;
+const filesIn = text => [...(text || '').matchAll(FILE)].map(m => ({ path: m[1], name: m[2] }));
+const wordsOf = text => (text || '').replace(FILE, '');
+const withFiles = (words, files) => words + (files.length ? (words && '\n') + files.map(f => `@"${f.path}"`).join(' ') : '');
+/** For places that have one line. */
+const plainText = text => [wordsOf(text).trim(), ...filesIn(text).map(f => f.name)].filter(Boolean).join(' ');
+const MOST_BYTES = 50 * 1024 * 1024;
+/** Small pictures of what was added since the page was opened, by path. */
+const pictures = new Map();
+let adding = 0;
+/** Nothing is sent without a file that is still on its way. */
+const ready = () => !adding || (note('One moment, a file is still being added'), false);
+
+async function keepFile(file) {
+  if (file.size > MOST_BYTES) return note(`${file.name} is larger than 50 MB. Write where it is instead`, true);
+  let body;
+  try { body = await file.arrayBuffer(); } catch { return note(`${file.name} cannot be read. For a folder, write where it is`, true); }
+  try {
+    const { path, error } = await (await ask(`/file?name=${encodeURIComponent(file.name)}`, { method: 'POST', body })).json();
+    if (error) return note(error, true);
+    if (/^image\/(png|jpeg|gif|webp)$/.test(file.type)) pictures.set(path, URL.createObjectURL(file));
+    return { path };
+  } catch { note(`${file.name} could not be added`, true); }
+}
+
+/** Adds files to the text of a box, whatever was typed meanwhile. */
+function useFiles(value, onInput) {
+  const now = useRef();
+  now.current = { value, onInput };
+  return async list => {
+    adding++;
+    try {
+      const added = (await Promise.all([...list].map(keepFile))).filter(Boolean);
+      const { value, onInput } = now.current;
+      if (added.length) onInput(withFiles(wordsOf(value), [...filesIn(value), ...added]));
+    } finally { adding--; }
+  };
+}
+
+const Files = ({ text, remove }) => {
+  const all = filesIn(text);
+  return all.length > 0 && html`<ul class="flex flex-wrap gap-1.5" aria-label="Files">${all.map(f => html`<li key=${f.path} class="flex max-w-full items-center gap-2 rounded-xl border border-line bg-page p-1 text-sm" title=${f.path}>
+    ${pictures.has(f.path) ? html`<img src=${pictures.get(f.path)} alt="" class="size-8 rounded-lg object-cover" />` : html`<span class="flex size-8 items-center justify-center text-dim"><${Icon} name="file" /></span>`}
+    <span class=${cx('min-w-0 max-w-52 truncate', !remove && 'pr-1.5')}>${f.name}</span>${remove && html`<button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove ${f.name}`} onClick=${() => remove(f)}><${Icon} name="x" c="size-3.5" /></button>`}</li>`)}</ul>`;
+};
+
+function Clip({ value, onInput, small }) {
+  const add = useFiles(value, onInput);
+  const el = useRef();
+  return html`<input ref=${el} type="file" multiple class="hidden" tabindex="-1" aria-hidden="true" onChange=${async e => { const list = [...e.target.files]; e.target.value = ''; await add(list); }} />
+    <button type="button" class=${cx('icon', small ? 'size-7!' : 'size-9!')} title="Add files. You can also drop or paste them" aria-label="Add files" onClick=${() => el.current.click()}><${Icon} name="clip" c=${small ? 'size-4' : 'size-4.5'} /></button>`;
+}
+
+// A file that is dropped goes to the message box around it. Without this the browser would leave the page for it.
+let dropOn = null;
+const mark = el => { if (dropOn !== el) { dropOn?.removeAttribute('data-over'); el?.setAttribute('data-over', ''); dropOn = el; } };
+const boxAt = e => e.target.closest?.('[data-files]');
+const isFiles = e => e.dataTransfer?.types.includes('Files');
+document.addEventListener('dragover', e => { if (isFiles(e)) { e.preventDefault(); const el = boxAt(e); mark(el); e.dataTransfer.dropEffect = el ? 'copy' : 'none'; } });
+document.addEventListener('dragleave', e => { if (!e.relatedTarget) mark(null); });
+document.addEventListener('drop', e => {
+  if (!isFiles(e)) return;
+  e.preventDefault();
+  mark(null);
+  boxAt(e)?.querySelector('[data-box]')?.dispatchEvent(new CustomEvent('files', { detail: [...e.dataTransfer.files] }));
+});
 
 // ---- Text of Claude ----
 
@@ -595,18 +677,18 @@ function Reply({ s }) {
   const write = v => { setText(v); drafts.set(keyOf(s), v); };
   const go = async () => { if (!text.trim()) return; const t = text; write(''); if (!await send([s], t)) write(t); };
   return html`<div class="flex items-end gap-1.5 rounded-2xl border border-line py-1 pr-1 pl-3 text-sm focus-within:border-ink" onClick=${e => e.stopPropagation()}>
-    <div class="min-w-0 flex-1 py-1"><${Box} value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message, for when it is done' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
-    <button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
+    <div class="min-w-0 flex-1 py-1"><${Box} files value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message, for when it is done' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
+    <${Clip} small value=${text} onInput=${write} /><button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
 }
 
 function Card({ s }) {
   const waiting = sent.get(keyOf(s))?.at(-1);
-  return html`<article class=${cx('card flex min-w-0 cursor-pointer flex-col gap-3 p-4 transition-shadow hover:shadow-md', ui.picked.has(s.tab) && 'ring-2 ring-ink')} onClick=${() => openChat(s)}>
+  return html`<article data-files="" class=${cx('card flex min-w-0 cursor-pointer flex-col gap-3 p-4 transition-shadow hover:shadow-md', ui.picked.has(s.tab) && 'ring-2 ring-ink')} onClick=${() => openChat(s)}>
     <div class="flex items-center gap-2.5"><${Dot} s=${s} />
       <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold">${nameOf(s)}</button>
       <span class="text-xs text-dim">${ago(s.at)}</span><${Tick} s=${s} /></div>
     <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} on its list` : ''}</div>
-    ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${waiting.text}` : glance(s) || 'Nothing said yet'}</p>`}
+    ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${plainText(waiting.text)}` : glance(s) || 'Nothing said yet'}</p>`}
     <div class="mt-auto space-y-2">${!s.waiting && html`<${Reply} key=${keyOf(s)} s=${s} />`}
       <div class="-mx-1.5 flex items-center" onClick=${e => e.stopPropagation()}><${Settings} list=${[s]} up />
         <span class="flex-1" />${busy(s) && html`<button type="button" class="icon" title="Stop" aria-label="Stop" onClick=${() => stop([s])}><${Icon} name="stop" /></button>`}
@@ -663,7 +745,7 @@ function Overview() {
 /** Messages that are sent often. A click sends one. */
 function Saved({ text, use }) {
   const items = state.messages.map(m => ({ name: html`<span class="line-clamp-2 [overflow-wrap:anywhere]">${m}</span>`, run: () => use(m) }));
-  const mine = text.trim();
+  const mine = wordsOf(text).trim();
   return html`<${Menu} up right c="icon size-9" title="Saved messages" label=${html`<${Icon} name="save" c="size-4.5" />`} items=${[
     ...items, items.length > 0 && null,
     mine && !state.messages.includes(mine) && { name: 'Save what you wrote', run: () => run({ do: 'keep-message', text: mine, keep: true }) },
@@ -686,9 +768,9 @@ function Bulk() {
   const list = state.sessions.filter(s => ui.picked.has(s.tab));
   const [up, down] = [list.filter(live), list.filter(shut)];
   const go = async () => { if (text.trim() && await send(list, text)) setText(''); };
-  return html`<div class="fixed inset-x-3 bottom-18 z-20 mx-auto max-w-3xl rounded-3xl border border-line bg-page p-3 shadow-2xl md:bottom-6 md:left-60" role="region" aria-label="Selected sessions">
-    <div class="flex items-end gap-2 px-1.5"><div class="min-w-0 flex-1 py-1.5"><${Box} value=${text} onInput=${setText} onSend=${go} placeholder=${`Message ${many(list.length, 'session')}`} /></div>
-      <${Saved} text=${text} use=${t => send(list, t)} /><button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
+  return html`<div class="fixed inset-x-3 bottom-18 z-20 mx-auto max-w-3xl rounded-3xl border border-line bg-page p-3 shadow-2xl md:bottom-6 md:left-60" role="region" aria-label="Selected sessions" data-files="">
+    <div class="flex items-end gap-2 px-1.5"><div class="min-w-0 flex-1 py-1.5"><${Box} files value=${text} onInput=${setText} onSend=${go} placeholder=${`Message ${many(list.length, 'session')}`} /></div>
+      <${Clip} value=${text} onInput=${setText} /><${Saved} text=${text} use=${t => send(list, t)} /><button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
     <div class="mt-1.5 flex flex-wrap items-center gap-1">${up.length > 0 && html`<${Settings} list=${up} up />`}
       ${up.some(busy) && html`<button type="button" class="pick" onClick=${() => stop(up.filter(busy))}>Stop</button>`}
       ${up.length > 0 && html`<button type="button" class="pick" onClick=${() => run({ do: 'send', tabs: up.map(s => s.tab), now: true })}>Restart</button><button type="button" class="pick text-bad" onClick=${() => close(up)}>Close</button>`}
@@ -749,7 +831,7 @@ function Tools({ list, results, last }) {
     ${show.map(t => html`<${Tool} key=${t.id} tool=${t} result=${results.get(t.id)} />`)}</div>`;
 }
 
-const You = ({ text, about, faint }) => html`<div class="flex flex-col items-end gap-1"><div class=${cx('max-w-[85%] rounded-3xl bg-soft px-4 py-2.5 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]', faint && 'opacity-60')}>${text}</div>${about && html`<div class="flex items-center gap-2 text-xs text-dim">${about}</div>`}</div>`;
+const You = ({ text, about, faint }) => html`<div class="flex flex-col items-end gap-1"><div class=${cx('max-w-[85%] rounded-3xl bg-soft px-4 py-2.5 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]', faint && 'opacity-60')}>${wordsOf(text)}${filesIn(text).length > 0 && html`<div class=${cx(wordsOf(text) && 'mt-1.5')}><${Files} text=${text} /></div>`}</div>${about && html`<div class="flex items-center gap-2 text-xs text-dim">${about}</div>`}</div>`;
 
 function Thread({ s, chat, earlier }) {
   const results = useMemo(() => new Map((chat?.items || []).filter(i => i.kind === 'result').map(i => [i.id, i])), [chat]);
@@ -796,10 +878,10 @@ function Tasks({ s }) {
   const edit = async t => { if (await place(t, null)) { drafts.set(keyOf(s), [drafts.get(keyOf(s)), t.text].filter(Boolean).join('\n')); draw(); } };
   const held = s.asking || s.waiting ? 'Goes on when you have answered' : s.limit ? 'Goes on after the limit' : s.halted ? 'Goes on when you write to it' : s.group === 'needs' ? 'Goes on when the problem is solved' : busy(s) ? 'Each one starts when the one before is done' : 'The next one starts in a moment';
   return html`<section class="rounded-2xl border border-line" aria-label="Task list"><div class="flex items-baseline gap-2 px-3 pt-2 pb-1 text-sm"><h3 class="font-medium">Next, ${many(all.length, 'task')}</h3><span class="flex-1 truncate text-xs text-dim">${held}</span></div>
-    <ol class="max-h-44 overflow-y-auto pb-1.5">${all.map((t, n) => html`<li key=${t.id} class="flex items-center gap-1 pr-1.5 pl-3 text-sm"><span class="w-5 text-xs text-dim">${n + 1}</span><span class="min-w-0 flex-1 truncate" title=${t.text}>${t.text}</span>
-      ${n > 0 && html`<button type="button" class="icon size-7!" title="Earlier" aria-label=${`Earlier: ${t.text}`} onClick=${() => place(t, n - 1)}><${Icon} name="up" c="size-3.5" /></button>`}
-      <button type="button" class="icon size-7!" title="Edit" aria-label=${`Edit: ${t.text}`} onClick=${() => edit(t)}><${Icon} name="pencil" c="size-3.5" /></button>
-      <button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove: ${t.text}`} onClick=${() => place(t, null)}><${Icon} name="x" c="size-3.5" /></button></li>`)}</ol></section>`;
+    <ol class="max-h-44 overflow-y-auto pb-1.5">${all.map((t, n) => html`<li key=${t.id} class="flex items-center gap-1 pr-1.5 pl-3 text-sm"><span class="w-5 text-xs text-dim">${n + 1}</span><span class="min-w-0 flex-1 truncate" title=${plainText(t.text)}>${plainText(t.text)}</span>
+      ${n > 0 && html`<button type="button" class="icon size-7!" title="Earlier" aria-label=${`Earlier: ${plainText(t.text)}`} onClick=${() => place(t, n - 1)}><${Icon} name="up" c="size-3.5" /></button>`}
+      <button type="button" class="icon size-7!" title="Edit" aria-label=${`Edit: ${plainText(t.text)}`} onClick=${() => edit(t)}><${Icon} name="pencil" c="size-3.5" /></button>
+      <button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove: ${plainText(t.text)}`} onClick=${() => place(t, null)}><${Icon} name="x" c="size-3.5" /></button></li>`)}</ol></section>`;
 }
 
 const LINE = { '+': 'bg-good/10 text-good', '-': 'bg-bad/10 text-bad', '@': 'bg-soft text-dim' };
@@ -857,9 +939,9 @@ function Chat({ s }) {
     if (!await send([s], text, more)) write(text);
   };
   const used = chat?.tokens;
-  const list = async () => { const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
+  const list = async () => { if (!ready()) return; const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
   const readOnly = s.group === 'outside';
-  return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)}>
+  return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)} data-files="">
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
       <button type="button" class="icon md:hidden" aria-label="All chats" onClick=${() => set({ session: null })}><${Icon} name="back" c="size-5" /></button>
       <div class="min-w-0 flex-1"><div class="flex items-center gap-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1><button type="button" class="icon -my-1 size-7!" title="Rename" aria-label="Rename" onClick=${() => rename(s)}><${Icon} name="pencil" c="size-3.5" /></button></div>
@@ -876,11 +958,11 @@ function Chat({ s }) {
     <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} /><${Tasks} s=${s} />
       ${readOnly ? html`<p class="rounded-2xl bg-soft px-4 py-3 text-sm text-dim">This session was started without sherd, so it can only be read here. To manage it, type /exit in its terminal and reopen it from this page.</p>`
       : !s.waiting && html`<div class="rounded-3xl border border-line bg-page p-2 shadow-sm focus-within:border-ink">
-        <div class="px-2.5 pt-1.5 pb-2"><${Box} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Write the next message. Claude gets it when it is done' : 'Message Claude'} /></div>
+        <div class="px-2.5 pt-1.5 pb-2"><${Box} files key=${key} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Write the next message. Claude gets it when it is done' : 'Message Claude'} /></div>
         <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
           ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when the rest of the list is done" onClick=${list}><${Icon} name="plus" /> Add to list</button>`}
-          <${Saved} text=${text} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
+          <${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
   </section>`;
 }
@@ -973,7 +1055,7 @@ function NewSession({ end }) {
   const [use, setUse] = useState({ mode: '', model: '', effort: '' });
   const [busyNow, setBusy] = useState(false);
   const go = async () => {
-    if (!folder || busyNow) return;
+    if (!folder || busyNow || !ready()) return;
     setBusy(true);
     expect();
     const ok = await run({ do: 'new', folder: folder.path, last, message: text, ...use });
@@ -982,8 +1064,8 @@ function NewSession({ end }) {
   };
   return html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">New session</h2>
     <${Folders} chosen=${folder} choose=${setFolder} />
-    ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink"><div class="px-2 pt-1 pb-2"><${Box} focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder="What should Claude do? (optional)" /></div>
-      <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /></div></div>
+    ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink" data-files=""><div class="px-2 pt-1 pb-2"><${Box} files focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder="What should Claude do? (optional)" /></div>
+      <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /><span class="flex-1" /><${Clip} value=${text} onInput=${setText} /></div></div>
       <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="size-4 accent-ink" checked=${last} onChange=${e => setLast(e.target.checked)} />Go on with the last conversation in this folder</label>`}
     <div class="flex justify-end gap-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button type="button" class="btn btn-main" disabled=${!folder || busyNow} onClick=${go}>${busyNow ? 'Starting...' : 'Start'}</button></div></div>`;
 }

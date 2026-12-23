@@ -33,6 +33,7 @@
   body { @apply bg-page text-ink font-sans antialiased; }
   button { cursor: pointer; }
   button:disabled { cursor: default; opacity: .45; }
+  [data-over] { outline: 2px dashed var(--busy); outline-offset: -6px; border-radius: 1rem; }
   :focus-visible { outline: 2px solid var(--busy); outline-offset: 2px; }
   textarea:focus-visible, input[type=text]:focus-visible, input[type=password]:focus-visible { outline: none; }
   * { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }

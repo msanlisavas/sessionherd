@@ -9,6 +9,7 @@ mod cmd;
 mod deputy;
 mod diff;
 mod edits;
+mod files;
 mod find;
 mod flags;
 mod groups;
