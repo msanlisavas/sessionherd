@@ -23,6 +23,8 @@ use std::{
 const TICK: Duration = Duration::from_millis(300);
 /// A command given to an idle session this recently was confirmed by the user just now.
 const JUST_NOW_MS: u64 = 10_000;
+/// No restart this close to a scheduled prompt.
+const DUE_MS: u64 = 20_000;
 
 /// What other commands ask a tab to do. The file stays until it is done.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -34,7 +36,7 @@ pub struct Command {
     /// The name of the account that goes on with the conversation.
     pub account: Option<String>,
     pub message: Option<String>,
-    /// Also when a background command or a scheduled wakeup would be lost.
+    /// Also when a background command or a loop would be lost.
     pub force: bool,
     /// Interrupts the work that is going on.
     pub stop: bool,
@@ -174,7 +176,11 @@ pub fn decide(r: &Record, c: &Command, input_idle: Option<u64>, quiet: u64, now:
     let settled = match r.status {
         Status::Working | Status::Waiting => false,
         Status::Background => c.force,
-        Status::Idle => c.force || r.crons == 0,
+        // What the person writes goes to Claude at once, as in the terminal, also between the turns of a loop.
+        Status::Idle => {
+            let due = r.due > 0 && now.abs_diff(r.due) < DUE_MS;
+            c.force || !due && (r.crons == 0 || c.now && c.message.is_some())
+        }
     };
     if !settled {
         return Decision::Later;
@@ -701,6 +707,18 @@ mod tests {
             assert_eq!(decide(&r, &command(5000), Some(999), 120, 5300), Decision::Later);
             assert_eq!(decide(&r, &forced, Some(999), 120, 5300), Decision::Now);
         }
+    }
+
+    #[test]
+    fn a_message_does_not_wait_for_a_loop() {
+        let looping = Record { crons: 1, ..idle_since(1000) };
+        let told = Command { message: Some("yes".into()), now: true, ..command(5000) };
+        assert_eq!(decide(&looping, &told, Some(0), 120, 900_000), Decision::Now);
+        let changed = Command { message: None, ..told.clone() };
+        assert_eq!(decide(&looping, &changed, Some(0), 120, 900_000), Decision::Later);
+        let due = Record { due: 905_000, ..idle_since(1000) };
+        assert_eq!(decide(&due, &told, Some(0), 120, 900_000), Decision::Later, "about to begin");
+        assert_eq!(decide(&due, &told, Some(0), 120, 926_000), Decision::Now);
     }
 
     #[test]

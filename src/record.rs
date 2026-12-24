@@ -60,8 +60,11 @@ pub struct Record {
     pub config_dir: Option<String>,
     /// The conversation has at least one prompt, so `--resume` will find it.
     pub prompted: bool,
-    /// Scheduled wakeups such as /loop.
+    /// Wakeups that Claude set for itself, as in /loop. They end with the process, other scheduled prompts
+    /// come back when the conversation is resumed.
     pub crons: usize,
+    /// When the next scheduled prompt is due. It is lost if the session is just being restarted then.
+    pub due: u64,
     pub wrapper_pid: u32,
     pub wrapper_start: u64,
     /// The version of the sherd that runs the tab. Nothing before 0.3.0.

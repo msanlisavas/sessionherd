@@ -2,6 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.7 - 2026-12-24
+
+- Messages, queues and changes no longer wait forever in a session in which Claude has scheduled something for later. Scheduled prompts come back when sherd restarts a session, so there was nothing to wait for
+- A message also reaches a session between the turns of a `/loop`. Its next wakeup is lost by that, so Claude is told to set it again
+- Below a message that waits, the page says what for, also when that is a background command
+
 ## 0.4.6 - 2026-12-24
 
 - Notes for each project, beside the queue and on a page of their own. One click gives a note to Claude, puts it in the queue, or starts a session with it

@@ -1845,6 +1845,29 @@ fn a_working_session_is_told_a_message_after_its_step() {
 }
 
 #[test]
+fn a_scheduled_prompt_or_a_loop_does_not_hold_a_message() {
+    let mut w = World::new("scheduled");
+    start_quick(&mut w, "a");
+    w.tell("a", "prompt check it tonight");
+    let tab = w.session()["tab"].clone();
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let late = 4_000_000_000_000u64;
+    w.tell("a", &format!(r#"scheduled [{{"id": "x", "next_fire_at": {late}}}]"#));
+    page.run(json!({"do": "send", "tabs": [tab], "message": "yes", "now": true}));
+    w.ready("a", 2);
+    assert_eq!(w.launches("a")[1].last().unwrap(), "yes");
+    assert!(!w.log("a").contains("ScheduleWakeup"), "nothing was lost");
+
+    w.tell("a", &format!(r#"scheduled [{{"id": "y", "loop": true, "next_fire_at": {late}}}]"#));
+    page.run(json!({"do": "send", "tabs": [tab], "message": "also this", "now": true}));
+    w.ready("a", 3);
+    assert_eq!(w.launches("a")[2].last().unwrap(), "also this");
+    assert_eq!(w.log("a").matches("ScheduleWakeup").count(), 1, "Claude knows that its wakeup is gone");
+}
+
+#[test]
 fn notes_stay_with_their_project() {
     let w = World::new("notes");
     let mut page = Page::new(&w);

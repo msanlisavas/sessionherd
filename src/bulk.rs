@@ -130,8 +130,8 @@ pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
         Status::Background if !command.force => {
             "background command running, will be done later (--force ends it)"
         }
-        Status::Idle if r.crons > 0 && !command.force => {
-            "has a scheduled wakeup, will be done later (--force drops it)"
+        Status::Idle if r.crons > 0 && !command.force && !(command.now && command.message.is_some()) => {
+            "in a loop, will be done later (--force ends the loop)"
         }
         _ => "now",
     })

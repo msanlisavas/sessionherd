@@ -73,6 +73,10 @@ fn main() {
         match what {
             "prompt" => hook(&dir, &id, "UserPromptSubmit", json!({"prompt": text})),
             "stop" => hook(&dir, &id, "Stop", json!({"last_assistant_message": text})),
+            "scheduled" => {
+                let crons = serde_json::from_str::<Value>(text).unwrap();
+                hook(&dir, &id, "Stop", json!({"last_assistant_message": "Set.", "session_crons": crons}));
+            }
             "background" => {
                 // Left running on purpose: the tests check that sherd ends it.
                 #[allow(clippy::zombie_processes)]
