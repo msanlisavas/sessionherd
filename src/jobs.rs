@@ -79,6 +79,13 @@ pub enum Job {
     Close {
         tabs: Vec<String>,
     },
+    /// Closes open sessions and opens them again in new tabs, which run this version of sherd.
+    Renew {
+        tabs: Vec<String>,
+        carry_on: bool,
+        #[serde(default)]
+        mode: String,
+    },
     /// Opens interrupted and closed sessions again.
     Open {
         tabs: Vec<String>,
@@ -232,6 +239,11 @@ impl Job {
                     1 => Ok("Closed. You can reopen it from the list.".into()),
                     n => Ok(format!("Closed {n} sessions. You can reopen them from the list.")),
                 }
+            }
+            Job::Renew { tabs, carry_on, mode: to } => {
+                let to = mode(Some(to))?;
+                let all = bulk::managed().into_iter().filter(|r| tabs.contains(&r.tab)).collect();
+                bulk::renew(all, carry_on, to)
             }
             Job::Open { tabs, carry_on, message } => {
                 let mut found = record::cut();

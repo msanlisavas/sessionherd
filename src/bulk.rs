@@ -9,7 +9,11 @@ use crate::{
     wrapper::Command,
 };
 use serde_json::json;
-use std::io::{IsTerminal, Write};
+use std::{
+    io::{IsTerminal, Write},
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 pub fn label(r: &Record) -> String {
     let queued = if Command::pending(&r.tab).is_some() { ", restart queued" } else { "" };
@@ -158,6 +162,49 @@ pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
             "{old} of these sessions began with an older sherd. Close and reopen them once, then this works"
         )
     })
+}
+
+/// Closes sessions and opens them again as they were, so that their tabs run this version. Every version
+/// knows how to close.
+pub fn renew(all: Vec<Record>, carry_on: bool, mode: Option<String>) -> Result<String, String> {
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut closing = Vec::new();
+    for r in all {
+        let queued = Command::pending(&r.tab).filter(|c| !c.quit);
+        let quit = Command { quit: true, ..Default::default() };
+        quit.send(&r.tab).map_err(|e| e.to_string())?;
+        closing.push((r, queued));
+    }
+    let mut closed = Vec::new();
+    let mut problem = None;
+    for (mut r, queued) in closing {
+        while record::load(&r.tab).is_some_and(|now| now.alive()) && Instant::now() < end {
+            sleep(Duration::from_millis(50));
+        }
+        if record::load(&r.tab).is_some_and(|now| now.alive()) {
+            problem = Some(format!("{} does not close. Type /exit in its terminal", r.title()));
+            continue;
+        }
+        r.wrapper_pid = 0;
+        r.wrapper_version.clear();
+        r.permission_mode = mode.clone().or(r.permission_mode);
+        if !carry_on {
+            r.set_status(Status::Idle);
+        }
+        let r = closed::adopt(r).map_err(|e| e.to_string())?;
+        if let Some(queued) = queued {
+            queued.send(&r.tab).map_err(|e| e.to_string())?;
+        }
+        closed.push(r);
+    }
+    match (closed.is_empty(), problem) {
+        (_, Some(problem)) => {
+            open_tabs(closed, carry_on);
+            Err(problem)
+        }
+        (true, None) => Err("that session was closed already".into()),
+        (false, None) => Ok(open_tabs(closed, carry_on)),
+    }
 }
 
 /// Gives open sessions a command and says in one line what comes of it.

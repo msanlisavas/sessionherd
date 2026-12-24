@@ -367,6 +367,8 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             // Grows with the conversation.
             "size": live.then_some(size), "doing": doing,
             "resume": r.resume_command(), "halted": r.halted,
+            // What the sherd in its tab cannot do: 1, lists and other accounts. 2, also modes and stopping.
+            "old": if !live || r.runs_since(0, 4) { 0 } else if r.wrapper_version.is_empty() { 2 } else { 1 },
             "tasks": tasks::of(&r.tab), "team": teams.get(&r.session_id),
             "limit": r.limit.as_ref().filter(|_| live).map(|l| json!({"until": l.until, "handled": limits::handled(r)})),
             "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).filter(|_| live),

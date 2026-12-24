@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.3 - 2026-12-24
+
+- Sessions that were opened with an older sherd can be reopened with one click on the page, with their conversation, settings and queued messages. Until now the page only said that they have to be closed
+
 ## 0.4.2 - 2026-12-23
 
 - Files that are given to the page are not copied any more if sherd finds them on the computer. Claude works with the file itself, of any size. Copies are only made of screenshots and of files that are not found, once for the same content, and go after 7 days instead of 30
