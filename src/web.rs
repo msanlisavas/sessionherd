@@ -398,7 +398,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
-        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(),
+        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(), "voice": paths::config()["voice"],
         "version": update::HERE, "update": update::available(),
     })
 }

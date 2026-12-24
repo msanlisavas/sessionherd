@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.5.0 - 2026-12-24
+
+- Speak instead of typing: a microphone beside the message box, the queue and the notes. What you say becomes text that you can still change, and is sent when you send it. The browser turns it into text, which in Chrome and Edge is done by Google and Microsoft. sherd says so before the first use
+
 ## 0.4.7 - 2026-12-24
 
 - Messages, queues and changes no longer wait forever in a session in which Claude has scheduled something for later. Scheduled prompts come back when sherd restarts a session, so there was nothing to wait for

@@ -21,6 +21,7 @@ Use it in the terminal or as a page in your browser. One small program, `sherd`:
 - **See and change the permission mode, model and effort** of one session or many, auto mode included
 - **See what changed**: the files a session has changed, line by line, without opening an editor
 - **Queue up what comes next.** Beside each conversation is a queue. Claude starts the next one when the last is done, and stops at a question
+- **Speak instead of typing**, in your language, with the microphone beside the message box. Your browser turns it into text: Chrome has that done by Google, Edge by Microsoft. Not in Firefox
 - **Keep notes for each project**: ideas, bugs, things for later. Every session of the project shows them, and one click gives a note to Claude, now or in the queue
 - **Search all conversations**, also old ones: "in which session did we fix that payment error?"
 - **Save messages** you send often, and put sessions in **groups**, for example by client, to message or change them together

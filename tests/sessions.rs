@@ -1897,6 +1897,12 @@ fn notes_stay_with_their_project() {
     page.run(json!({"do": "place-note", "folder": project, "id": id, "to": null}));
     assert_eq!(texts(), ["first\nline"]);
 
+    // The language for speaking is kept with the other settings.
+    page.run(json!({"do": "voice", "lang": "tr-TR"}));
+    let config = json_of(&w.root.join("state").join("config.json"));
+    assert_eq!(config["voice"], "tr-TR");
+    assert!(page.ask("POST /do", json!({"do": "voice", "lang": "a b\"c"}))["error"].is_string());
+
     // Notes that cannot be read are not replaced.
     fs::write(&file, "{ broken").unwrap();
     assert!(
