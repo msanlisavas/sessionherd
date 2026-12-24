@@ -16,6 +16,10 @@ pub const WROTE: &str =
     "The user wrote this in sherd while you were working. Take it into account from here on, \
     then go on with what you were doing unless it says otherwise:\n\n";
 
+/// Claude still believes in a wakeup that ended with the process.
+const NO_WAKEUP: &str = "sherd restarted this session. The wakeup you had set with ScheduleWakeup is gone. \
+    If the loop should go on, set it again after you have answered the user.";
+
 pub fn run() {
     // Also for `claude -p`, which is not one of our tabs.
     accounts::hand_to_commands();
@@ -50,9 +54,11 @@ pub fn run() {
         .then(|| record::load(&tab).filter(|r| event["session_id"] == r.session_id.as_str()))
         .flatten()
         .and_then(|r| limits::just_reached(&r));
-    let mut ours = false;
+    let (mut ours, mut slept) = (false, false);
     let Some(record) = record::update(&tab, |r| {
+        let had = r.crons > 0 && event["source"] == "resume" && event["session_id"] == r.session_id.as_str();
         ours = apply(r, &event);
+        slept = ours && had;
         if ours && limit.is_some() {
             r.limit = limit;
         }
@@ -60,6 +66,10 @@ pub fn run() {
     }) else {
         return;
     };
+    if slept {
+        let told = json!({"hookEventName": "SessionStart", "additionalContext": NO_WAKEUP});
+        println!("{}", json!({"hookSpecificOutput": told}));
+    }
     if ours && !record.deputy {
         if let Some(answer) = deputy::on_event(&record, &event).or_else(|| asks::wait(&record, &event)) {
             println!("{answer}");
@@ -166,6 +176,7 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
             }
             if event["source"] != "compact" {
                 names::settled(&r.session_id);
+                (r.crons, r.due) = (0, 0);
                 r.set_status(Status::Idle);
             }
         }
@@ -190,7 +201,16 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
         }
         "Stop" => {
             let some = |key: &str| event[key].as_array().map_or(0, Vec::len);
-            r.crons = some("session_crons");
+            let crons = event["session_crons"].as_array().map_or(&[][..], Vec::as_slice);
+            // A version of Claude Code that does not tell them apart may lose any of them.
+            r.crons =
+                crons.iter().filter(|c| c["loop"] == true || c["next_fire_at"].as_f64().is_none()).count();
+            r.due = crons
+                .iter()
+                .filter_map(|c| c["next_fire_at"].as_f64())
+                .map(|at| at as u64)
+                .min()
+                .unwrap_or(0);
             r.set_status(if some("background_tasks") > 0 { Status::Background } else { Status::Idle });
             r.last_message = tail(&field(event, "last_assistant_message"), 4000);
             r.asking = claude::asks(&r.last_message);
@@ -334,6 +354,9 @@ mod tests {
             ),
         );
         assert_eq!((r.status, r.asking, r.crons), (Status::Background, false, 0));
+        let crons = json!([{"id": "x", "next_fire_at": 9000.25}, {"loop": true, "next_fire_at": 7000}]);
+        apply(&mut r, &event("a", "Stop", json!({"session_crons": crons})));
+        assert_eq!((r.crons, r.due), (1, 7000), "only the loop would be lost");
     }
 
     #[test]

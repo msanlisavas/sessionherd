@@ -350,6 +350,8 @@ const limitText = s => {
   if (s.limit.handled) return left ? `Limit reached, goes on in ${left}` : 'Limit reached, goes on in a moment';
   return left ? `Limit reached, resets in ${left}` : 'Limit reached';
 };
+/** When Claude gets a message. Next to a background command it would only get it by a restart, which ends the command. */
+const whenSent = (s, text = '') => s.status === 'background' ? 'Claude gets it when the background command has ended' : !busy(s) ? 'Claude gets it in a moment' : text.startsWith('/') ? 'Sent when Claude is done' : 'Claude gets it after the step it is on';
 const statusText = s => ({
   needs: s.limit ? limitText(s) : s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
   busy: s.status === 'background' ? 'A command runs in the background' : 'Working',
@@ -915,8 +917,8 @@ function Thread({ s, chat, earlier }) {
       : g.kind === 'error' ? html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${g.text}</div>`
       : html`<div class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
     ${waiting.map(m => html`<${You} text=${m.text} faint about="Sending" />`)}
-    ${queued?.message && html`<${You} text=${queued.message} faint about=${html`${busy(s) && !queued.message.startsWith('/') ? 'Claude gets it after the step it is on' : 'Sent when Claude is done'}
-      <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>Interrupt and send now</button>
+    ${queued?.message && html`<${You} text=${queued.message} faint about=${html`${whenSent(s, queued.message)}
+      <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>${s.status === 'background' ? 'End the command and send now' : 'Interrupt and send now'}</button>
       <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
     ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
     ${busy(s) && html`<div class="flex items-center gap-2.5 text-sm text-dim"><${Dot} s=${s} />${statusText(s)}</div>`}
@@ -969,7 +971,7 @@ function Task({ s, t, n, count, drag, setDrag }) {
   const place = (id, to) => run({ do: 'place-task', tab: s.tab, id, to }, true);
   const now = async () => { if (await place(t.id, null) !== null && !await send([s], t.text)) addTask(s, t.text); };
   return html`<${Item} files t=${t} n=${n} count=${count} mark=${n + 1} drag=${drag} setDrag=${setDrag} place=${place} remove=${() => place(t.id, null)} change=${text => run({ do: 'edit-task', tab: s.tab, id: t.id, text }, true)}>
-    ${live(s) && !s.waiting && act('Send now', busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts it now', now)}<//>`;
+    ${live(s) && !s.waiting && act('Send now', whenSent(s, t.text), now)}<//>`;
 }
 
 const notesOf = p => state.notes[p.key]?.notes || [];
@@ -996,7 +998,7 @@ function NoteList({ p, give }) {
 function Side({ s }) {
   const p = s.project;
   const tab = (id, name, count) => html`<button type="button" role="tab" aria-selected=${String(ui.side === id)} class=${cx('btn btn-sm', ui.side === id && 'btn-main')} onClick=${() => set({ side: id })}>${name}${count > 0 && html` <span class="font-normal opacity-60">${count}</span>`}</button>`;
-  const give = (t, used) => !s.waiting && html`${act(shut(s) ? 'Reopen and send' : 'Send', busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts with it now', async () => { if (shut(s)) expect(); if (await send([s], t.text)) used(); })}
+  const give = (t, used) => !s.waiting && html`${act(shut(s) ? 'Reopen and send' : 'Send', whenSent(s, t.text), async () => { if (shut(s)) expect(); if (await send([s], t.text)) used(); })}
     ${live(s) && act('Add to queue', 'Claude starts it when it is done with the rest', async () => { if (await addTask(s, t.text)) { used(); note('In the queue'); } })}`;
   return html`<aside class="hidden w-72 shrink-0 flex-col border-l border-line xl:flex 2xl:w-80" aria-label=${ui.side === 'queue' ? 'Queue' : 'Notes'}>
     <div role="tablist" class="flex gap-1.5 px-3 pt-3 pb-2">${tab('queue', 'Queue', s.tasks?.length)}${tab('notes', 'Notes', notesOf(p).length)}</div>

@@ -133,7 +133,7 @@ To update, type `sherd update`, or press **Update** in `sherd ui` when it says t
 - **Idle** sessions change right away.
 - **Working** sessions are queued. They change once they are idle and you have not typed for two minutes. `sherd apply` skips that wait.
 - Sessions with an **open question** are never touched, because the question would be lost.
-- Sessions with a **background command** (a dev server, say) or a scheduled wakeup wait too. `--force` ends the command.
+- Sessions with a **background command** (a dev server, say) wait too, and so do changes to a session in a **`/loop`**. `--force` ends the command or the loop. Prompts that Claude has scheduled for a time are kept.
 
 Two things to know. Text you typed in a tab but did not send is lost when that tab changes. And the first message afterwards may re-read the whole conversation uncached, which uses more of your limit.
 

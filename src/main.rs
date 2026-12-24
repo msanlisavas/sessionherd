@@ -62,7 +62,7 @@ Usage: sherd [command]
   mode <mode> [names]          Change the permission mode: manual, acceptEdits, plan, auto
   restart [names]              Relaunch, for example after a Claude Code update
   send <text> [names]          Send the same message
-      --force                    also end background commands and scheduled wakeups
+      --force                    also end background commands and loops
       --yes                      do not ask
   rename <session> <new name>  Like /rename in Claude Code, without going there
   task <session> [text]        Put something on the list of a session. It starts when the rest is done
