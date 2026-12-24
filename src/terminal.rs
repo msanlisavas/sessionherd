@@ -1,11 +1,12 @@
 //! Opens cut sessions again, each in its own tab.
-use crate::{paths, record::Record};
+use crate::{paths, record::Record, sys};
 use std::{
+    collections::HashMap,
     env,
     path::Path,
     process::{Command, Stdio},
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +113,63 @@ pub fn command(terminal: Terminal, sherd: &str, cwd: &str, title: &str, args: &[
         Terminal::None if cfg!(windows) => vec![format!("cd {}; {ps}", ps_quote(cwd))],
         Terminal::None => vec![in_folder],
     }
+}
+
+/// The shell a session was started from. It stays behind in its tab when the session ends.
+pub struct Shell {
+    pid: u32,
+    start: u64,
+    wrapper: (u32, u64),
+}
+
+/// The shells of open sessions, as far as closing them closes nothing but the tab.
+pub fn shells(records: &[Record]) -> Vec<Shell> {
+    let all = sys::processes();
+    let shell_of = |r: &Record| {
+        let own = all.iter().find(|p| p.pid == r.wrapper_pid && r.alive())?;
+        let shell = all.iter().find(|p| p.pid == own.parent && p.is_shell())?;
+        let start = sys::start_time(shell.pid)?;
+        // A later process may have been given the id of a parent that is gone.
+        (start <= r.wrapper_start && sys::owns_tab(shell, &all)).then_some(Shell {
+            pid: shell.pid,
+            start,
+            wrapper: (r.wrapper_pid, r.wrapper_start),
+        })
+    };
+    records.iter().filter_map(shell_of).collect()
+}
+
+/// Closes the tabs in the background once their sessions have ended and `ready` agrees. A tab in which
+/// something else runs stays.
+pub fn close_tabs(mut shells: Vec<Shell>, ready: impl Fn() -> bool + Send + 'static) {
+    /// Prompts start short-lived programs of their own. What takes longer is the user's.
+    const BUSY: Duration = Duration::from_secs(3);
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut ended: HashMap<u32, Instant> = HashMap::new();
+        while !shells.is_empty() && Instant::now() < end {
+            // Also gives a shell time to go on with a script, if it was running one.
+            sleep(Duration::from_millis(250));
+            if !ready() {
+                continue;
+            }
+            let all = sys::processes();
+            shells.retain(|shell| {
+                if sys::start_time(shell.wrapper.0) == Some(shell.wrapper.1) {
+                    return true;
+                }
+                if sys::start_time(shell.pid) != Some(shell.start) {
+                    return false;
+                }
+                let since = *ended.entry(shell.pid).or_insert_with(Instant::now);
+                if all.iter().any(|p| p.parent == shell.pid && p.name != "conhost") {
+                    return since.elapsed() < BUSY;
+                }
+                sys::end_shell(shell.pid);
+                false
+            });
+        }
+    });
 }
 
 /// Set by claude for what it starts. A new tab opened from inside a session is not part of it.

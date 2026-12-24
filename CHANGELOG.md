@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.4 - 2026-12-24
+
+- Closing or reopening a session on the page also closes its terminal tab, which used to stay open with an empty prompt. A tab in which something else is still running stays
+
 ## 0.4.3 - 2026-12-24
 
 - Sessions that were opened with an older sherd can be reopened with one click on the page, with their conversation, settings and queued messages. Until now the page only said that they have to be closed

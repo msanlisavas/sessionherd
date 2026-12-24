@@ -1,8 +1,22 @@
 //! What differs per operating system: process identity, stopping a process tree, terminal modes, idle time.
 pub use imp::*;
 
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub name: String,
+}
+
+impl Process {
+    pub fn is_shell(&self) -> bool {
+        let name = self.name.trim_start_matches('-');
+        ["powershell", "pwsh", "cmd", "sh", "bash", "zsh", "fish", "dash", "ksh"].contains(&name)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::Process;
     use std::{
         io,
         os::windows::io::AsRawHandle,
@@ -11,16 +25,19 @@ mod imp {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE,
+            CloseHandle, SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+            STILL_ACTIVE,
         },
         Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         System::{
             Console::*,
+            Diagnostics::ToolHelp::*,
             JobObjects::*,
             SystemInformation::GetTickCount,
             Threading::{
-                GetExitCodeProcess, GetProcessTimes, OpenProcess, CREATE_BREAKAWAY_FROM_JOB,
-                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, TerminateProcess,
+                CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
             },
         },
         UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -48,6 +65,47 @@ mod imp {
     pub fn started_ms(pid: u32) -> Option<u64> {
         // Windows counts 100 ns steps since 1601.
         start_time(pid).map(|t| (t / 10_000).saturating_sub(11_644_473_600_000))
+    }
+
+    pub fn processes() -> Vec<Process> {
+        let mut all = Vec::new();
+        unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if list == INVALID_HANDLE_VALUE {
+                return all;
+            }
+            let mut p: PROCESSENTRY32W = std::mem::zeroed();
+            p.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(list, &mut p);
+            while more != 0 {
+                let end = p.szExeFile.iter().position(|&c| c == 0).unwrap_or(p.szExeFile.len());
+                let name = String::from_utf16_lossy(&p.szExeFile[..end]).to_lowercase();
+                all.push(Process {
+                    pid: p.th32ProcessID,
+                    parent: p.th32ParentProcessID,
+                    name: name.trim_end_matches(".exe").to_string(),
+                });
+                more = Process32NextW(list, &mut p);
+            }
+            CloseHandle(list);
+        }
+        all
+    }
+
+    /// Whether a shell belongs to a tab, and not to a script or program that waits for it.
+    pub fn owns_tab(shell: &Process, all: &[Process]) -> bool {
+        !all.iter().any(|p| p.pid == shell.parent && (p.is_shell() || p.name == "node"))
+    }
+
+    /// Ends a shell as if the user had typed `exit`: terminals keep a tab open after any other exit code.
+    pub fn end_shell(pid: u32) {
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                TerminateProcess(handle, 0);
+                CloseHandle(handle);
+            }
+        }
     }
 
     /// A job object holding claude and everything it starts.
@@ -184,6 +242,7 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
+    use super::Process;
     use std::{
         collections::HashMap,
         io,
@@ -236,6 +295,32 @@ mod imp {
             (read == size && info.pbi_status != ZOMBIE)
                 .then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
         }
+    }
+
+    pub fn processes() -> Vec<Process> {
+        let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid=,args="]).output() else {
+            return Vec::new();
+        };
+        let line = |l: &str| {
+            let mut words = l.split_whitespace();
+            Some(Process {
+                pid: words.next()?.parse().ok()?,
+                parent: words.next()?.parse().ok()?,
+                name: words.next()?.rsplit('/').next()?.to_string(),
+            })
+        };
+        String::from_utf8_lossy(&out.stdout).lines().filter_map(line).collect()
+    }
+
+    /// Whether a shell belongs to a tab, and not to a script or program that waits for it. Terminals start
+    /// theirs as the leader of a session or, on macOS, as a login shell.
+    pub fn owns_tab(shell: &Process, _: &[Process]) -> bool {
+        shell.name.starts_with('-') || unsafe { libc::getsid(shell.pid as i32) } == shell.pid as i32
+    }
+
+    /// Tells a shell that its tab is closed.
+    pub fn end_shell(pid: u32) {
+        signal(pid, libc::SIGHUP);
     }
 
     fn descendants(root: u32) -> Vec<(u32, u64)> {

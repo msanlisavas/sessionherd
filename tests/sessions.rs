@@ -1270,6 +1270,7 @@ fn the_page_never_tells_a_key() {
     fs::copy(SHERD, w.root.join("state").join("bin").join(program)).unwrap();
     let mut page = Page::new(&w);
     page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
     page.run(json!({"do": "save-key", "name": "SHOP_KEY", "value": "made-up-1234567"}));
     page.run(json!({"do": "add-account", "name": "work", "apiKey": true}));
     page.run(json!({"do": "pays", "account": "work", "how": "api-key", "key": "SHOP_KEY"}));
@@ -1395,10 +1396,69 @@ fn the_page_steers_sessions() {
     until("the session to close", || w.sessions().iter().all(|s| s["state"] != "running"));
 }
 
+/// Starts a session from a shell, as a terminal does, which then waits for the user or runs `then`.
+fn start_in_shell(w: &mut World, fake: &str, then: &str) {
+    let like = w.command(fake, &[]);
+    let mut c;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c = Command::new("powershell.exe");
+        let run = format!("& '{SHERD}' run; {then}");
+        // A console of its own that nobody sees. Without one the shell would end with its input.
+        c.args(["-NoLogo", "-NoProfile", "-NoExit", "-Command", &run]).creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c = Command::new("sh");
+        c.args(["-c", &format!("'{SHERD}' run; {then}\nread x")]);
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+    }
+    for (name, value) in like.get_envs() {
+        match value {
+            Some(value) => c.env(name, value),
+            None => c.env_remove(name),
+        };
+    }
+    c.current_dir(like.get_current_dir().unwrap()).stdin(Stdio::piped()).stdout(Stdio::null());
+    w.started.push(c.spawn().unwrap());
+}
+
+#[test]
+fn closing_a_session_closes_its_tab() {
+    let mut w = World::new("page-tab");
+    start_in_shell(&mut w, "a", "");
+    w.ready("a", 1);
+    start_in_shell(&mut w, "b", if cfg!(windows) { "ping -n 15 127.0.0.1" } else { "sleep 15" });
+    w.ready("b", 1);
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let tabs: Vec<Value> = records(&w.root).iter().map(|r| r["tab"].clone()).collect();
+    page.run(json!({"do": "close", "tabs": tabs}));
+
+    let mut code = None;
+    until("the tab to close", || {
+        code = w.started[0].try_wait().unwrap();
+        code.is_some()
+    });
+    if cfg!(windows) {
+        assert!(code.unwrap().success(), "a terminal would keep the tab");
+    }
+    sleep(Duration::from_secs(1));
+    assert!(w.started[1].try_wait().unwrap().is_none(), "something else was running there");
+}
+
 #[test]
 fn a_tab_of_an_older_version_is_opened_again() {
     let mut w = World::new("page-renew");
-    w.start("a", &["run", "--model", "opus"]);
+    start_in_shell(&mut w, "a", "");
     w.ready("a", 1);
     w.tell("a", "prompt long job");
     let old = w.session();
@@ -1413,14 +1473,17 @@ fn a_tab_of_an_older_version_is_opened_again() {
     assert_eq!(all.len(), 1);
     let new = &all[0];
     assert_ne!(new["tab"], old["tab"]);
-    for same in ["session_id", "cwd", "model"] {
+    for same in ["session_id", "cwd"] {
         assert_eq!(new[same], old[same], "{same}");
     }
     assert_eq!(new["permission_mode"], "plan");
+    sleep(Duration::from_secs(1));
+    assert!(w.started[0].try_wait().unwrap().is_none(), "the new tab is not there yet");
     w.start("b", &["resume", new["tab"].as_str().unwrap(), "--continue"]);
     w.ready("b", 1);
     let args = &w.launches("b")[0];
     assert!(args.last().unwrap().ends_with("and then this") && args.last().unwrap().len() > 20, "{args:?}");
+    until("the old tab to close", || w.started[0].try_wait().unwrap().is_some());
 }
 
 #[test]

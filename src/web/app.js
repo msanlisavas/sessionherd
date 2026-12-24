@@ -242,7 +242,7 @@ function renew(list, what, { mode, carryOn = true } = {}) {
   const [it, has] = one ? ['It', 'it has'] : ['They', 'they have'];
   const about = [
     what && `${it} ${one ? 'was' : 'were'} opened with an older sherd, which cannot ${what}.`,
-    `${it} ${one ? 'closes and opens' : 'close and open'} again in a new terminal tab. The conversation is kept, and you can close the old tab.`,
+    `${it} ${one ? 'closes and opens' : 'close and open'} again in a new terminal tab. The conversation is kept.`,
     list.some(busy) && (carryOn ? 'Claude is interrupted, and goes on in the new tab.' : 'Claude stops what it is doing.'),
     list.some(s => s.status === 'background') && `Commands that ${has} left running in the background end.`,
   ];
