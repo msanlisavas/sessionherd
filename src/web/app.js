@@ -8,7 +8,7 @@ let state = null;
 let over = null;
 let draw = () => {};
 const ui = {
-  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false, team: null, query: '', old: null,
+  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false, team: null, query: '', old: null, side: 'queue', project: null,
 };
 const set = change => { Object.assign(ui, change); draw(); };
 /** Text that was typed but not sent, by conversation. */
@@ -18,7 +18,7 @@ const sent = new Map();
 const chats = new Map();
 
 const PAGES = [
-  ['overview', 'Overview', 'grid'], ['chats', 'Chats', 'chat'], ['usage', 'Usage', 'gauge'],
+  ['overview', 'Overview', 'grid'], ['chats', 'Chats', 'chat'], ['notes', 'Notes', 'note'], ['usage', 'Usage', 'gauge'],
   ['accounts', 'Accounts', 'users'], ['keys', 'Keys', 'key'], ['history', 'History', 'history'],
 ];
 const MODES = {
@@ -314,6 +314,7 @@ const expect = () => { expected = { known: new Set(state.sessions.filter(live).m
 // ---- Small parts ----
 
 const ICONS = {
+  note: ['M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8z', 'M15 3v6h6', 'M7 13h8', 'M7 17h5'],
   clip: ['m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48'],
   file: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z', 'M14 2v5h6'],
   grid: ['M3 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM14 4a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM14 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1zM3 15a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z'],
@@ -712,6 +713,7 @@ const Tick = ({ s }) => html`<input type="checkbox" class="size-4 shrink-0 accen
 
 const moreItems = s => [
   { name: 'Rename', run: () => rename(s) },
+  s.project && { name: 'Notes of the project', about: s.project.name, run: () => set({ page: 'notes', project: s.project }) },
   live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
   s.old > 0 && !s.waiting && { name: 'Reopen with the new sherd', about: 'Same conversation, in a new tab', run: () => renew([s]) },
   live(s) && !s.waiting && state.accounts.length > 0 && { name: 'Move to another account...', run: () => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Which account goes on with this?</h2>
@@ -802,12 +804,13 @@ function Overview() {
 }
 
 /** Messages that are sent often. A click sends one. */
-function Saved({ text, use }) {
+function Saved({ text, use, project }) {
   const items = state.messages.map(m => ({ name: html`<span class="line-clamp-2 [overflow-wrap:anywhere]">${m}</span>`, run: () => use(m) }));
   const mine = wordsOf(text).trim();
   return html`<${Menu} up right c="icon size-9" title="Saved messages" label=${html`<${Icon} name="save" c="size-4.5" />`} items=${[
     ...items, items.length > 0 && null,
     mine && !state.messages.includes(mine) && { name: 'Save what you wrote', run: () => run({ do: 'keep-message', text: mine, keep: true }) },
+    mine && project && { name: `Save as a note for ${project.name}`, run: () => run({ do: 'add-note', folder: project.path, text: mine }) },
     { name: 'Edit the list...', about: items.length ? undefined : 'Messages you send often, one click away', run: () => set({ dialog: { body: SavedList } }) },
   ]} />`;
 }
@@ -940,25 +943,85 @@ async function addTask(s, text) {
   return await run({ do: 'add-task', tab: s.tab, text }, true) !== null;
 }
 
-function Task({ s, t, n, count, drag, setDrag }) {
+/** One of a list that can be changed in its place and dragged. `place` moves it by its id, or removes it without a place. */
+function Item({ t, n, count, drag, setDrag, place, change, remove, files, mark, children, about }) {
   const [text, setText] = useState(null);
   const name = plainText(t.text);
-  const place = to => run({ do: 'place-task', tab: s.tab, id: t.id, to }, true);
-  const save = async () => { if (text.trim() && (text === t.text || await run({ do: 'edit-task', tab: s.tab, id: t.id, text }, true) !== null)) setText(null); };
-  const now = async () => { if (await place(null) !== null && !await send([s], t.text)) addTask(s, t.text); };
-  const drop = e => { e.preventDefault(); if (drag && drag.id !== t.id) run({ do: 'place-task', tab: s.tab, id: drag.id, to: n }, true); setDrag(null); };
+  const save = async () => { if (text.trim() && (text === t.text || await change(text) !== null)) setText(null); };
+  const drop = e => { e.preventDefault(); if (drag && drag.id !== t.id) place(drag.id, n); setDrag(null); };
   const button = (icon, label, act) => html`<button type="button" class="icon size-7!" title=${label} aria-label=${`${label}: ${name}`} onClick=${act}><${Icon} name=${icon} c="size-3.5" /></button>`;
-  if (text !== null) return html`<li class="rounded-2xl border border-ink bg-page p-3 text-sm" data-files="" onKeyDown=${e => { if (e.key === 'Escape') { e.stopPropagation(); setText(null); } }}>
-    <${Box} files focus value=${text} onInput=${setText} onSend=${save} label=${`Change: ${name}`} />
+  if (text !== null) return html`<li class="rounded-2xl border border-ink bg-page p-3 text-sm" data-files=${files ? '' : null} onKeyDown=${e => { if (e.key === 'Escape') { e.stopPropagation(); setText(null); } }}>
+    <${Box} files=${files} focus value=${text} onInput=${setText} onSend=${save} label=${`Change: ${name}`} />
     <div class="mt-2 flex justify-end gap-1.5"><button type="button" class="btn btn-sm" onClick=${() => setText(null)}>Cancel</button><button type="button" class="btn btn-sm btn-main" onClick=${save}>Save</button></div></li>`;
-  return html`<li draggable class=${cx('group cursor-grab rounded-2xl border border-line bg-page p-3 text-sm', drag?.id === t.id && 'opacity-40', drag?.over === t.id && drag.id !== t.id && 'border-ink!')}
+  return html`<li draggable class=${cx('cursor-grab rounded-2xl border border-line bg-page p-3 text-sm', drag?.id === t.id && 'opacity-40', drag?.over === t.id && drag.id !== t.id && 'border-ink!')}
       onDragStart=${e => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', name); setDrag({ id: t.id }); }} onDragEnd=${() => setDrag(null)}
       onDragOver=${e => { if (!drag) return; e.preventDefault(); if (drag.over !== t.id) setDrag({ ...drag, over: t.id }); }} onDrop=${drop}>
-    <div class="flex gap-2.5"><span class="text-dim tabular-nums">${n + 1}</span><p class="line-clamp-5 min-w-0 flex-1 whitespace-pre-line [overflow-wrap:anywhere]" title=${name}>${name}</p></div>
-    <div class="mt-1.5 -mr-1.5 -mb-1.5 flex items-center justify-end text-dim">
-      ${live(s) && !s.waiting && html`<button type="button" class="mr-auto ml-4.5 text-xs underline hover:text-ink" title=${busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts it now'} onClick=${now}>Send now</button>`}
-      ${n > 0 && button('up', 'Earlier', () => place(n - 1))}${n < count - 1 && button('later', 'Later', () => place(n + 1))}
-      ${button('pencil', 'Edit', () => setText(t.text))}${button('x', 'Remove', () => place(null))}</div></li>`;
+    <div class="flex gap-2.5">${mark && html`<span class="text-dim tabular-nums">${mark}</span>`}<p class="line-clamp-6 min-w-0 flex-1 whitespace-pre-line [overflow-wrap:anywhere]" title=${name}>${name}</p></div>
+    ${about && html`<p class="mt-1 text-xs text-dim">${about}</p>`}
+    <div class=${cx('mt-1.5 -mr-1.5 -mb-1.5 flex items-center text-dim', mark && 'pl-4.5')}><div class="flex flex-1 items-center gap-3 text-xs">${children}</div>
+      ${n > 0 && button('up', 'Earlier', () => place(t.id, n - 1))}${n < count - 1 && button('later', 'Later', () => place(t.id, n + 1))}
+      ${button('pencil', 'Edit', () => setText(t.text))}${button('x', 'Remove', remove)}</div></li>`;
+}
+
+const act = (name, title, run) => html`<button type="button" class="underline hover:text-ink" title=${title} onClick=${run}>${name}</button>`;
+
+function Task({ s, t, n, count, drag, setDrag }) {
+  const place = (id, to) => run({ do: 'place-task', tab: s.tab, id, to }, true);
+  const now = async () => { if (await place(t.id, null) !== null && !await send([s], t.text)) addTask(s, t.text); };
+  return html`<${Item} files t=${t} n=${n} count=${count} mark=${n + 1} drag=${drag} setDrag=${setDrag} place=${place} remove=${() => place(t.id, null)} change=${text => run({ do: 'edit-task', tab: s.tab, id: t.id, text }, true)}>
+    ${live(s) && !s.waiting && act('Send now', busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts it now', now)}<//>`;
+}
+
+const notesOf = p => state.notes[p.key]?.notes || [];
+
+/** The notes of a project. `give` shows how one of them gets to Claude. */
+function NoteList({ p, give }) {
+  const key = `note ${p.key}`;
+  const [, typed] = useState(0);
+  const [drag, setDrag] = useState(null);
+  const all = notesOf(p);
+  const text = drafts.get(key) || '';
+  const write = v => { drafts.set(key, v); typed(n => n + 1); };
+  const add = async () => { if (!text.trim()) return; write(''); if (await run({ do: 'add-note', folder: p.path, text }, true) === null) write(text); };
+  const place = (id, to) => run({ do: 'place-note', folder: p.path, id, to }, true);
+  const used = t => run({ do: 'note-used', folder: p.path, id: t.id }, true);
+  return html`<div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">${all.length ? html`<ol class="space-y-2">${all.map((t, n) => html`<${Item} key=${t.id} t=${t} n=${n} count=${all.length} drag=${drag} setDrag=${setDrag} place=${place}
+        about=${t.used > 0 && `Given to Claude ${ago(t.used) === 'now' ? 'just now' : `${ago(t.used)} ago`}`} remove=${() => sure('Delete this note?', plainText(t.text).slice(0, 200), 'Delete', () => place(t.id, null))} change=${text => run({ do: 'edit-note', folder: p.path, id: t.id, text }, true)}>${give(t, () => used(t))}<//>`)}</ol>`
+      : html`<p class="px-1 text-sm text-dim">Ideas, bugs, things to do later. They stay with ${p.name}, whichever session you are in, until you give one to Claude or delete it.</p>`}</div>
+    <div class="m-3 mt-0 rounded-2xl border border-line p-2 pl-3 text-sm focus-within:border-ink"><div class="py-1"><${Box} value=${text} onInput=${write} onSend=${add} placeholder=${`Note for ${p.name}`} label="New note" /></div>
+      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`;
+}
+
+/** What is beside a conversation: what comes next in it, and the notes of its project. */
+function Side({ s }) {
+  const p = s.project;
+  const tab = (id, name, count) => html`<button type="button" role="tab" aria-selected=${String(ui.side === id)} class=${cx('btn btn-sm', ui.side === id && 'btn-main')} onClick=${() => set({ side: id })}>${name}${count > 0 && html` <span class="font-normal opacity-60">${count}</span>`}</button>`;
+  const give = (t, used) => !s.waiting && html`${act(shut(s) ? 'Reopen and send' : 'Send', busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts with it now', async () => { if (shut(s)) expect(); if (await send([s], t.text)) used(); })}
+    ${live(s) && act('Add to queue', 'Claude starts it when it is done with the rest', async () => { if (await addTask(s, t.text)) { used(); note('In the queue'); } })}`;
+  return html`<aside class="hidden w-72 shrink-0 flex-col border-l border-line xl:flex 2xl:w-80" aria-label=${ui.side === 'queue' ? 'Queue' : 'Notes'}>
+    <div role="tablist" class="flex gap-1.5 px-3 pt-3 pb-2">${tab('queue', 'Queue', s.tasks?.length)}${tab('notes', 'Notes', notesOf(p).length)}</div>
+    ${ui.side === 'queue' ? html`<${Queue} s=${s} side />` : html`<p class="truncate px-4 pb-2 text-xs text-dim" title=${p.place}>${p.name}</p><${NoteList} key=${p.key} p=${p} give=${give} />`}</aside>`;
+}
+
+/** The notes of every project, also of those without an open session. */
+function Notes() {
+  const projects = new Map(Object.entries(state.notes));
+  for (const s of state.sessions) if (s.project && (live(s) || s.group === 'cut') && !projects.has(s.project.key)) projects.set(s.project.key, s.project);
+  if (ui.project && !projects.has(ui.project.key)) projects.set(ui.project.key, ui.project);
+  const all = [...projects.values()].sort((a, b) => notesOf(b).length - notesOf(a).length || a.name.localeCompare(b.name));
+  const p = all.find(p => p.key === ui.project?.key) || all[0];
+  const choose = () => chooseFolder('Notes for which project?', async folder => { const found = await run({ do: 'project', folder }, true); if (found) set({ project: JSON.parse(found) }); return found; });
+  const give = (t, used) => {
+    const here = state.sessions.filter(s => s.project?.key === p.key && live(s) && !s.waiting);
+    return html`<div class="text-ink"><${Menu} up=${false} c="text-dim underline hover:text-ink" label="Give to Claude" items=${[
+      ...here.map(s => ({ name: nameOf(s), about: statusText(s), run: async () => { if (await send([s], t.text)) { used(); note(`Sent to ${nameOf(s)}`); } } })), here.length > 0 && null,
+      { name: 'New session', about: `In ${p.name}, begins with this note`, run: async () => { if (!ready()) return; expect(); if (await run({ do: 'new', folder: p.path, last: false, message: t.text })) used(); else expected = null; } }]} /></div>`;
+  };
+  return html`<div class="flex min-h-0 flex-1 flex-col md:flex-row"><div class="flex shrink-0 flex-col border-line md:w-72 md:border-r lg:w-80">
+      <div class="flex items-center gap-2 p-3 pl-5"><h1 class="flex-1 font-semibold">Notes</h1><button type="button" class="icon" title="Another project" aria-label="Another project" onClick=${choose}><${Icon} name="plus" c="size-5" /></button></div>
+      <nav aria-label="Projects" class="flex gap-1 overflow-x-auto px-2 pb-2 md:min-h-0 md:flex-1 md:flex-col md:overflow-y-auto">${all.map(one => html`<button type="button" key=${one.key} title=${one.place} aria-current=${one === p ? 'true' : null} class=${cx('flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-left text-sm hover:bg-soft', one === p && 'bg-soft font-medium')} onClick=${() => set({ project: one })}><span class="flex-1 truncate">${one.name}</span>${notesOf(one).length > 0 && html`<span class="text-xs text-dim">${notesOf(one).length}</span>`}</button>`)}</nav></div>
+    ${p ? html`<section class="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col md:px-3" aria-label=${p.name}><header class="px-4 py-3"><h2 class="truncate font-semibold">${p.name}</h2><p class="truncate text-xs text-dim">${p.place}</p></header><${NoteList} key=${p.key} p=${p} give=${give} /></section>`
+      : html`<p class="m-auto p-6 text-center text-dim">Choose a project with the plus, then write down what you do not want to forget.</p>`}</div>`;
 }
 
 /** What the session does next, one after the other. Beside the conversation, or above the message box where that is too narrow. */
@@ -978,12 +1041,10 @@ function Queue({ s, side }) {
   };
   const list = html`<ol class="space-y-2">${all.map((t, n) => html`<${Task} key=${t.id} s=${s} t=${t} n=${n} count=${all.length} drag=${drag} setDrag=${setDrag} />`)}</ol>`;
   if (!side) return all.length > 0 && html`<details class="rounded-2xl border border-line xl:hidden"><summary class="flex cursor-pointer items-baseline gap-2 px-3 py-2 text-sm"><span class="font-medium">Queue, ${all.length}</span><span class="flex-1 truncate text-xs text-dim">${heldBy(s)}</span></summary><div class="max-h-60 overflow-y-auto px-2 pb-2">${list}</div></details>`;
-  return html`<aside class="hidden w-72 shrink-0 flex-col border-l border-line xl:flex 2xl:w-80" aria-label="Queue">
-    <header class="px-4 pt-3.5 pb-2"><h2 class="text-sm font-semibold">Queue${all.length > 0 && html` <span class="font-normal text-dim">${all.length}</span>`}</h2>
-      ${all.length > 0 && html`<p class="mt-0.5 text-xs text-dim">${heldBy(s)}</p>`}</header>
+  return html`${all.length > 0 && html`<p class="px-4 pb-2 text-xs text-dim">${heldBy(s)}</p>`}
     <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">${all.length ? list : html`<p class="px-1 text-sm text-dim">Write down what Claude should do next. It starts each one when the one before is done, and waits if it needs you.</p>`}<div ref=${end} /></div>
     ${live(s) && html`<div data-files="" class="m-3 mt-0 rounded-2xl border border-line p-2 pl-3 text-sm focus-within:border-ink"><div class="py-1"><${Box} files value=${text} onInput=${write} onSend=${add} placeholder=${all.length || busy(s) ? 'And after that?' : 'What should Claude do?'} label="Add to the queue" /></div>
-      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`}</aside>`;
+      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`}`;
 }
 
 const LINE = { '+': 'bg-good/10 text-good', '-': 'bg-bad/10 text-bad', '@': 'bg-soft text-dim' };
@@ -1064,9 +1125,9 @@ function Chat({ s }) {
         <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
           ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when it is done with the rest" onClick=${list}><${Icon} name="plus" /> Add to queue</button>`}
-          <${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
+          <${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} project=${s.project} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
-  </section>${!readOnly && (live(s) || s.tasks?.length > 0) && html`<${Queue} key=${key} s=${s} side />`}</div>`;
+  </section>${!readOnly && html`<${Side} key=${key} s=${s} />`}</div>`;
 }
 
 const GROUPS = [['needs', 'Needs you'], ['busy', 'Working'], ['idle', 'Ready'], ['cut', 'Interrupted'], ['outside', 'Without sherd'], ['closed', 'Closed']];
@@ -1431,7 +1492,7 @@ function App() {
   const needs = state.sessions.filter(s => s.group === 'needs').length;
   const link = ([id, name, icon], small) => html`<button type="button" aria-current=${ui.page === id ? 'page' : null} class=${cx(small ? 'relative flex flex-1 flex-col items-center gap-0.5 py-2 text-[.68rem]' : 'flex h-9 w-full items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', ui.page === id ? cx('font-medium text-ink', !small && 'bg-soft') : 'text-dim')} onClick=${() => set({ page: id })}>
     <${Icon} name=${icon} c=${small ? 'size-5' : 'size-4'} /><span class=${small ? '' : 'flex-1 text-left'}>${name}</span>${id === 'chats' && needs > 0 && html`<span class=${cx('rounded-full bg-need px-1.5 text-xs font-medium text-page', small && 'absolute top-1 left-1/2 ml-1.5')}>${needs}</span>`}</button>`;
-  const View = { overview: Overview, chats: Chats, usage: Usage, accounts: Accounts, keys: Keys, history: History, search: Search }[ui.page];
+  const View = { overview: Overview, chats: Chats, notes: Notes, usage: Usage, accounts: Accounts, keys: Keys, history: History, search: Search }[ui.page];
   return html`<div class="flex h-dvh">
     <aside class="hidden w-56 shrink-0 flex-col gap-1 border-r border-line bg-side p-3 md:flex">
       <div class="flex items-center gap-2 px-2 py-2 text-lg font-semibold tracking-tight"><${Logo} />sherd</div>

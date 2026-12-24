@@ -5,7 +5,7 @@ use crate::{
     asks::{self, Reply},
     bulk, chat,
     closed::{self, Closed},
-    deputy, flags, groups, install, keep, keys, limits, names, paths, record,
+    deputy, flags, groups, install, keep, keys, limits, names, notes, paths, record,
     record::Record,
     repos::{self, tidy, Repo},
     tasks, terminal, update,
@@ -59,6 +59,31 @@ pub enum Job {
         tab: String,
         id: u64,
         to: Option<usize>,
+    },
+    /// Notes belong to the project that the folder is in.
+    AddNote {
+        folder: String,
+        text: String,
+    },
+    EditNote {
+        folder: String,
+        id: u64,
+        text: String,
+    },
+    /// Without a place it is deleted.
+    PlaceNote {
+        folder: String,
+        id: u64,
+        to: Option<usize>,
+    },
+    /// Which project a folder is in, as the page shows it.
+    Project {
+        folder: String,
+    },
+    /// Claude got it.
+    NoteUsed {
+        folder: String,
+        id: u64,
     },
     /// Keeps a message to send again, or forgets it.
     KeepMessage {
@@ -236,6 +261,14 @@ impl Job {
                 tasks::place(&tab, id, to)?;
                 Ok(if to.is_some() { "Moved" } else { "Taken off the queue" }.into())
             }
+            Job::AddNote { folder, text } => notes::add(&folder, &text).map(|_| "Noted".into()),
+            Job::EditNote { folder, id, text } => notes::edit(&folder, id, &text).map(|_| "Changed".into()),
+            Job::PlaceNote { folder, id, to } => {
+                notes::place(&folder, id, to)?;
+                Ok(if to.is_some() { "Moved" } else { "Deleted" }.into())
+            }
+            Job::Project { folder } => Ok(notes::project(&folder).to_string()),
+            Job::NoteUsed { folder, id } => notes::used(&folder, id).map(|_| "Sent".into()),
             Job::KeepMessage { text, keep } => groups::keep_message(&text, keep),
             Job::Group { sessions, name } => groups::put(&sessions, &name),
             Job::AtLimit { how, accounts } => limits::choose(&how, &accounts),
