@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.6 - 2026-12-24
+
+- Notes for each project, beside the queue and on a page of their own. One click gives a note to Claude, puts it in the queue, or starts a session with it
+
 ## 0.4.5 - 2026-12-24
 
 - A message to a session that is working reaches Claude after the step it is on, as in the terminal. It used to wait until everything was done. Files that come with it are read without asking

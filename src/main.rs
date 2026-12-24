@@ -21,6 +21,7 @@ mod keys;
 mod limits;
 mod mcp;
 mod names;
+mod notes;
 mod notify;
 mod pages;
 mod paths;

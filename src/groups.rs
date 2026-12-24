@@ -19,7 +19,7 @@ pub fn all() -> BTreeMap<String, String> {
 }
 
 /// Changes a file of ours while nobody else does. One that cannot be read is not replaced by an empty one.
-fn change<T: Default + Serialize + DeserializeOwned>(
+pub fn change<T: Default + Serialize + DeserializeOwned>(
     file: &Path,
     work: impl FnOnce(&mut T) -> Result<(), String>,
 ) -> Result<(), String> {

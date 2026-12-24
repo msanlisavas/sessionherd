@@ -1837,10 +1837,49 @@ fn a_working_session_is_told_a_message_after_its_step() {
     send(json!({"message": "/compact"}));
     w.tell("a", "edit x.rs");
     assert_eq!(told(), 2);
-    w.tell("a", "stop Done.");
+    // It may be closed before it can say that it is done.
+    w.order("a", "stop Done.");
     w.ready("a", 2);
     let last = w.launches("a").pop().unwrap();
     assert!(last.contains(&"opus".into()) && last.last().unwrap() == "/compact", "{last:?}");
+}
+
+#[test]
+fn notes_stay_with_their_project() {
+    let w = World::new("notes");
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let project = w.root.join("my work; ö");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(project.join("src")).unwrap();
+    let file = w.root.join("state").join("notes.json");
+    let notes = || {
+        let all = json_of(&file);
+        assert_eq!(all.as_object().unwrap().len(), 1, "one project: {all}");
+        all.as_object().unwrap().values().next().unwrap()["notes"].as_array().unwrap().clone()
+    };
+    let texts = || notes().iter().map(|n| n["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    page.run(json!({"do": "add-note", "folder": project, "text": " first\nline "}));
+    page.run(json!({"do": "add-note", "folder": project.join("src"), "text": "second"}));
+    assert_eq!(texts(), ["first\nline", "second"]);
+    let id = notes()[1]["id"].clone();
+    page.run(json!({"do": "place-note", "folder": project, "id": id, "to": 0}));
+    page.run(json!({"do": "edit-note", "folder": project, "id": id, "text": "changed"}));
+    assert_eq!(texts(), ["changed", "first\nline"]);
+    page.run(json!({"do": "note-used", "folder": project, "id": id}));
+    assert!(notes()[0]["used"].as_u64().unwrap() > 0);
+    let empty = page.ask("POST /do", json!({"do": "add-note", "folder": project, "text": "  "}));
+    assert!(empty["error"].is_string());
+    page.run(json!({"do": "place-note", "folder": project, "id": id, "to": null}));
+    assert_eq!(texts(), ["first\nline"]);
+
+    // Notes that cannot be read are not replaced.
+    fs::write(&file, "{ broken").unwrap();
+    assert!(
+        page.ask("POST /do", json!({"do": "add-note", "folder": project, "text": "x"}))["error"].is_string()
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{ broken");
 }
 
 #[test]

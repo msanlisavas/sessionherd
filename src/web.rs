@@ -6,7 +6,7 @@ use crate::{
     chat::{self, Want},
     claude, deputy, diff, files, find, groups, install,
     jobs::Job,
-    keep, keys, limits, paths,
+    keep, keys, limits, notes, paths,
     record::{Record, Status},
     repos, statusline, sys, tasks, terminal,
     ui::{App, Kind, Row},
@@ -364,7 +364,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
         let doing = known.last.clone().filter(|_| r.status == Status::Working && live);
         json!({
             "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
-            "title": r.title(), "name": r.name, "account": accounts::name_of(r.config_dir.as_deref()),
+            "title": r.title(), "name": r.name, "project": notes::project(&r.cwd), "account": accounts::name_of(r.config_dir.as_deref()),
             "text": text, "status": r.status, "at": r.status_at,
             "model": model, "effort": effort, "mode": mode_of(r),
             "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
@@ -398,7 +398,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
-        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(),
+        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(),
         "version": update::HERE, "update": update::available(),
     })
 }
