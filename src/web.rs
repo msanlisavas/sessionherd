@@ -187,6 +187,10 @@ impl Server {
                 Some(value) => reply_json(stream, "200 OK", value),
                 None => reply(stream, "404 Not Found", "text/plain", ""),
             },
+            ("POST", "/used") => {
+                tasks::page_used();
+                reply_json(stream, "200 OK", json!({}))
+            }
             ("POST", "/find-file") => {
                 let known = serde_json::from_slice(&r.body).ok();
                 reply_json(stream, "200 OK", json!({"path": known.and_then(|k| files::find(&k))}))

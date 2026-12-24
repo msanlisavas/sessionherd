@@ -15,12 +15,12 @@ Use it in the terminal or as a page in your browser. One small program, `sherd`:
 `sherd ui` opens a page in your browser with all your sessions on it.
 
 - **See everything at once**: who needs you, who is working and on what, what was interrupted
-- **Chat with any session**: read the whole conversation, send messages, interrupt it, or write to a closed one to reopen it
+- **Chat with any session**: read the whole conversation, send messages, also while Claude works, interrupt it, or write to a closed one to reopen it
 - **Give it files**: drop them on a session, paste a screenshot, or use the paper clip. sherd looks for the file on your computer and tells Claude where it is, so nothing is stored twice. Only what it does not find, or what is no file yet, such as a screenshot, is kept as a copy in `~/.sessionherd/files` for 7 days
 - **Answer without looking for the tab**: allow or deny a command, choose an answer, approve a plan. The same prompt stays open in the terminal, and the first answer counts
 - **See and change the permission mode, model and effort** of one session or many, auto mode included
 - **See what changed**: the files a session has changed, line by line, without opening an editor
-- **Give a session a list of tasks.** It starts the next one when the last is done, and stops at a question
+- **Queue up what comes next.** Beside each conversation is a queue. Claude starts the next one when the last is done, and stops at a question
 - **Search all conversations**, also old ones: "in which session did we fix that payment error?"
 - **Save messages** you send often, and put sessions in **groups**, for example by client, to message or change them together
 - **Rename a session** with the pencil next to its name
@@ -276,8 +276,9 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 
 ## Limits
 
-- Continuing after a usage limit, switching accounts and task lists need the terminal tab of the session to stay open.
-- A task list goes on once nobody has typed for 20 seconds. Text that you typed in that tab but did not send is lost then.
+- Continuing after a usage limit, switching accounts and queues need the terminal tab of the session to stay open.
+- A queue goes on a moment after Claude is done if you are using the page, and otherwise once nobody has typed for 20 seconds. Text that you typed in that tab but did not send is lost then.
+- A message to a working session reaches Claude after the step it is on, through a hook. Slash commands and very long messages wait until it is done.
 - "Changes" shows what is different in the git repository. It cannot tell your own changes, or those of another session there, from those of Claude.
 - **macOS is experimental.** It compiles and its tests run in CI, but nobody has used it on a real Mac yet. [Tell us](https://github.com/msanlisavas/sessionherd/issues) how it goes.
 - Restore opens tabs in Windows Terminal, iTerm2, tmux and GNOME Terminal, and windows in Terminal.app. Elsewhere it prints the commands to run.

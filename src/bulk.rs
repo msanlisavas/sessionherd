@@ -226,6 +226,7 @@ pub fn send_to(targets: &[Record], command: &Command) -> String {
             Some(_) => later += 1,
         }
     }
+    let told = command.message.as_ref().is_some_and(|m| !m.starts_with('/')) && command.account.is_none();
     let now_doing = match command {
         Command { message: Some(_), .. } => "getting your message now",
         Command { stop: true, .. } => "stopped",
@@ -233,7 +234,7 @@ pub fn send_to(targets: &[Record], command: &Command) -> String {
     };
     let parts = [
         (now, now_doing),
-        (later, "will follow once idle"),
+        (later, if told { "will get it while working" } else { "will follow once idle" }),
         (asking, "skipped, waiting for your answer"),
         (failed, "could not be reached"),
     ];

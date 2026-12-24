@@ -202,6 +202,15 @@ function tell() {
 for (const what of ['focus', 'blur']) addEventListener(what, tell);
 document.addEventListener('visibilitychange', tell);
 
+let used = 0;
+/** A queue goes on at once if the person types here and not in a terminal. */
+function inUse() {
+  if (!token || Date.now() - used < 4000) return;
+  used = Date.now();
+  ask('/used', { method: 'POST' }).catch(() => {});
+}
+for (const what of ['keydown', 'pointerdown', 'pointermove']) document.addEventListener(what, inUse, { passive: true });
+
 const openChat = s => { set({ page: 'chats', session: keyOf(s), palette: false }); };
 
 const rename = s => set({ palette: false, dialog: {
@@ -317,6 +326,7 @@ const ICONS = {
   pencil: ['M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z', 'm15 5 4 4'],
   search: ['m21 21-4.34-4.34', 'M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16'],
   up: ['m5 12 7-7 7 7', 'M12 19V5'],
+  later: ['m19 12-7 7-7-7', 'M12 5v14'],
   stop: ['M7 7h10v10H7z'],
   x: ['M18 6 6 18', 'm6 6 12 12'],
   check: ['M20 6 9 17l-5-5'],
@@ -721,7 +731,7 @@ function Reply({ s }) {
   const write = v => { setText(v); drafts.set(keyOf(s), v); };
   const go = async () => { if (!text.trim()) return; const t = text; write(''); if (!await send([s], t)) write(t); };
   return html`<div class="flex items-end gap-1.5 rounded-2xl border border-line py-1 pr-1 pl-3 text-sm focus-within:border-ink" onClick=${e => e.stopPropagation()}>
-    <div class="min-w-0 flex-1 py-1"><${Box} files value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message, for when it is done' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
+    <div class="min-w-0 flex-1 py-1"><${Box} files value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message Claude while it works' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
     <${Clip} small value=${text} onInput=${write} /><button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
 }
 
@@ -731,7 +741,7 @@ function Card({ s }) {
     <div class="flex items-center gap-2.5"><${Dot} s=${s} />
       <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold">${nameOf(s)}</button>
       <span class="text-xs text-dim">${ago(s.at)}</span><${Tick} s=${s} /></div>
-    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} on its list` : ''}</div>
+    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} in its queue` : ''}</div>
     ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${plainText(waiting.text)}` : glance(s) || 'Nothing said yet'}</p>`}
     <div class="mt-auto space-y-2">${!s.waiting && html`<${Reply} key=${keyOf(s)} s=${s} />`}
       <div class="-mx-1.5 flex items-center" onClick=${e => e.stopPropagation()}><${Settings} list=${[s]} up />
@@ -845,7 +855,7 @@ function useChat(s) {
       // Two answers may have been on their way at once.
       else if (old.to === had.to) chats.set(key, { ...old, items: old.items.concat(part.items), to: part.to, tokens: part.tokens || old.tokens });
       const typed = chats.get(key).items.filter(i => i.kind === 'you').slice(-20);
-      const open = (sent.get(key) || []).filter(m => !typed.some(i => i.text.trim() === m.text.trim() && Date.parse(i.at) > m.at - 5000) && Date.now() - m.at < 600000);
+      const open = (sent.get(key) || []).filter(m => !typed.some(i => i.text.includes(m.text.trim()) && Date.parse(i.at) > m.at - 5000) && Date.now() - m.at < 600000);
       if (sent.has(key)) open.length ? sent.set(key, open) : sent.delete(key);
       if (!gone) again(n => n + 1);
       draw();
@@ -902,7 +912,7 @@ function Thread({ s, chat, earlier }) {
       : g.kind === 'error' ? html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${g.text}</div>`
       : html`<div class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
     ${waiting.map(m => html`<${You} text=${m.text} faint about="Sending" />`)}
-    ${queued?.message && html`<${You} text=${queued.message} faint about=${html`Sent when Claude is done
+    ${queued?.message && html`<${You} text=${queued.message} faint about=${html`${busy(s) && !queued.message.startsWith('/') ? 'Claude gets it after the step it is on' : 'Sent when Claude is done'}
       <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>Interrupt and send now</button>
       <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
     ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
@@ -919,18 +929,61 @@ function AtLimit({ s }) {
       ${s.limit.handled ? html`<button type="button" class="btn btn-sm" onClick=${() => run({ do: 'stay', tab: s.tab })}>Do not go on by itself</button>` : html`<button type="button" class="btn btn-sm" onClick=${other}>Choose what happens at a limit</button>`}</div></section>`;
 }
 
-/** What the session does next, one after the other. */
-function Tasks({ s }) {
+/** Why the next one in the queue does not start yet. */
+const heldBy = s => s.asking || s.waiting ? 'Goes on when you have answered' : s.limit ? 'Goes on after the limit' : s.halted ? 'Goes on when you write to it'
+  : s.group === 'needs' ? 'Goes on when the problem is solved' : shut(s) ? 'Goes on when the session is open again'
+  : s.status === 'background' ? 'Goes on when the background command has ended' : busy(s) ? 'Each one starts when the one before is done' : 'The next one starts in a moment';
+
+async function addTask(s, text) {
+  if (!ready()) return false;
+  if (s.old) { renew([s], 'work through a queue'); return false; }
+  return await run({ do: 'add-task', tab: s.tab, text }, true) !== null;
+}
+
+function Task({ s, t, n, count, drag, setDrag }) {
+  const [text, setText] = useState(null);
+  const name = plainText(t.text);
+  const place = to => run({ do: 'place-task', tab: s.tab, id: t.id, to }, true);
+  const save = async () => { if (text.trim() && (text === t.text || await run({ do: 'edit-task', tab: s.tab, id: t.id, text }, true) !== null)) setText(null); };
+  const now = async () => { if (await place(null) !== null && !await send([s], t.text)) addTask(s, t.text); };
+  const drop = e => { e.preventDefault(); if (drag && drag.id !== t.id) run({ do: 'place-task', tab: s.tab, id: drag.id, to: n }, true); setDrag(null); };
+  const button = (icon, label, act) => html`<button type="button" class="icon size-7!" title=${label} aria-label=${`${label}: ${name}`} onClick=${act}><${Icon} name=${icon} c="size-3.5" /></button>`;
+  if (text !== null) return html`<li class="rounded-2xl border border-ink bg-page p-3 text-sm" data-files="" onKeyDown=${e => { if (e.key === 'Escape') { e.stopPropagation(); setText(null); } }}>
+    <${Box} files focus value=${text} onInput=${setText} onSend=${save} label=${`Change: ${name}`} />
+    <div class="mt-2 flex justify-end gap-1.5"><button type="button" class="btn btn-sm" onClick=${() => setText(null)}>Cancel</button><button type="button" class="btn btn-sm btn-main" onClick=${save}>Save</button></div></li>`;
+  return html`<li draggable class=${cx('group cursor-grab rounded-2xl border border-line bg-page p-3 text-sm', drag?.id === t.id && 'opacity-40', drag?.over === t.id && drag.id !== t.id && 'border-ink!')}
+      onDragStart=${e => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', name); setDrag({ id: t.id }); }} onDragEnd=${() => setDrag(null)}
+      onDragOver=${e => { if (!drag) return; e.preventDefault(); if (drag.over !== t.id) setDrag({ ...drag, over: t.id }); }} onDrop=${drop}>
+    <div class="flex gap-2.5"><span class="text-dim tabular-nums">${n + 1}</span><p class="line-clamp-5 min-w-0 flex-1 whitespace-pre-line [overflow-wrap:anywhere]" title=${name}>${name}</p></div>
+    <div class="mt-1.5 -mr-1.5 -mb-1.5 flex items-center justify-end text-dim">
+      ${live(s) && !s.waiting && html`<button type="button" class="mr-auto ml-4.5 text-xs underline hover:text-ink" title=${busy(s) ? 'Claude gets it after the step it is on' : 'Claude starts it now'} onClick=${now}>Send now</button>`}
+      ${n > 0 && button('up', 'Earlier', () => place(n - 1))}${n < count - 1 && button('later', 'Later', () => place(n + 1))}
+      ${button('pencil', 'Edit', () => setText(t.text))}${button('x', 'Remove', () => place(null))}</div></li>`;
+}
+
+/** What the session does next, one after the other. Beside the conversation, or above the message box where that is too narrow. */
+function Queue({ s, side }) {
+  const key = `queue ${keyOf(s)}`;
+  const [, typed] = useState(0);
+  const [drag, setDrag] = useState(null);
+  const end = useRef();
   const all = s.tasks || [];
-  if (!all.length) return null;
-  const place = (t, to) => run({ do: 'place-task', tab: s.tab, id: t.id, to }, true);
-  const edit = async t => { if (await place(t, null)) { drafts.set(keyOf(s), [drafts.get(keyOf(s)), t.text].filter(Boolean).join('\n')); draw(); } };
-  const held = s.asking || s.waiting ? 'Goes on when you have answered' : s.limit ? 'Goes on after the limit' : s.halted ? 'Goes on when you write to it' : s.group === 'needs' ? 'Goes on when the problem is solved' : busy(s) ? 'Each one starts when the one before is done' : 'The next one starts in a moment';
-  return html`<section class="rounded-2xl border border-line" aria-label="Task list"><div class="flex items-baseline gap-2 px-3 pt-2 pb-1 text-sm"><h3 class="font-medium">Next, ${many(all.length, 'task')}</h3><span class="flex-1 truncate text-xs text-dim">${held}</span></div>
-    <ol class="max-h-44 overflow-y-auto pb-1.5">${all.map((t, n) => html`<li key=${t.id} class="flex items-center gap-1 pr-1.5 pl-3 text-sm"><span class="w-5 text-xs text-dim">${n + 1}</span><span class="min-w-0 flex-1 truncate" title=${plainText(t.text)}>${plainText(t.text)}</span>
-      ${n > 0 && html`<button type="button" class="icon size-7!" title="Earlier" aria-label=${`Earlier: ${plainText(t.text)}`} onClick=${() => place(t, n - 1)}><${Icon} name="up" c="size-3.5" /></button>`}
-      <button type="button" class="icon size-7!" title="Edit" aria-label=${`Edit: ${plainText(t.text)}`} onClick=${() => edit(t)}><${Icon} name="pencil" c="size-3.5" /></button>
-      <button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove: ${plainText(t.text)}`} onClick=${() => place(t, null)}><${Icon} name="x" c="size-3.5" /></button></li>`)}</ol></section>`;
+  const text = drafts.get(key) || '';
+  const write = v => { drafts.set(key, v); typed(n => n + 1); };
+  const add = async () => {
+    if (!text.trim()) return;
+    write('');
+    if (!await addTask(s, text)) return write(text);
+    end.current?.scrollIntoView({ block: 'nearest' });
+  };
+  const list = html`<ol class="space-y-2">${all.map((t, n) => html`<${Task} key=${t.id} s=${s} t=${t} n=${n} count=${all.length} drag=${drag} setDrag=${setDrag} />`)}</ol>`;
+  if (!side) return all.length > 0 && html`<details class="rounded-2xl border border-line xl:hidden"><summary class="flex cursor-pointer items-baseline gap-2 px-3 py-2 text-sm"><span class="font-medium">Queue, ${all.length}</span><span class="flex-1 truncate text-xs text-dim">${heldBy(s)}</span></summary><div class="max-h-60 overflow-y-auto px-2 pb-2">${list}</div></details>`;
+  return html`<aside class="hidden w-72 shrink-0 flex-col border-l border-line xl:flex 2xl:w-80" aria-label="Queue">
+    <header class="px-4 pt-3.5 pb-2"><h2 class="text-sm font-semibold">Queue${all.length > 0 && html` <span class="font-normal text-dim">${all.length}</span>`}</h2>
+      ${all.length > 0 && html`<p class="mt-0.5 text-xs text-dim">${heldBy(s)}</p>`}</header>
+    <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">${all.length ? list : html`<p class="px-1 text-sm text-dim">Write down what Claude should do next. It starts each one when the one before is done, and waits if it needs you.</p>`}<div ref=${end} /></div>
+    ${live(s) && html`<div data-files="" class="m-3 mt-0 rounded-2xl border border-line p-2 pl-3 text-sm focus-within:border-ink"><div class="py-1"><${Box} files value=${text} onInput=${write} onSend=${add} placeholder=${all.length || busy(s) ? 'And after that?' : 'What should Claude do?'} label="Add to the queue" /></div>
+      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`}</aside>`;
 }
 
 const LINE = { '+': 'bg-good/10 text-good', '-': 'bg-bad/10 text-bad', '@': 'bg-soft text-dim' };
@@ -988,9 +1041,9 @@ function Chat({ s }) {
     if (!await send([s], text, more)) write(text);
   };
   const used = chat?.tokens;
-  const list = async () => { if (!ready()) return; if (s.old) return renew([s], 'keep a list of tasks'); const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
+  const list = async () => { const t = text; write(''); if (!await addTask(s, t)) write(t); };
   const readOnly = s.group === 'outside';
-  return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)} data-files="">
+  return html`<div class="flex min-w-0 flex-1"><section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)} data-files="">
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
       <button type="button" class="icon md:hidden" aria-label="All chats" onClick=${() => set({ session: null })}><${Icon} name="back" c="size-5" /></button>
       <div class="min-w-0 flex-1"><div class="flex items-center gap-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1><button type="button" class="icon -my-1 size-7!" title="Rename" aria-label="Rename" onClick=${() => rename(s)}><${Icon} name="pencil" c="size-3.5" /></button></div>
@@ -1004,16 +1057,16 @@ function Chat({ s }) {
         ${chat ? html`<${Thread} s=${s} chat=${chat} earlier=${earlier} />` : html`<p class="text-dim">Reading...</p>`}
         ${chat && !chat.items.length && !sent.get(key) && !busy(s) && html`<p class="py-16 text-center text-dim">Nothing said yet. What should Claude do in ${s.folder}?</p>`}
       </div>`}</div>
-    <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} /><${Tasks} s=${s} />
+    <div class="mx-auto w-full max-w-3xl space-y-3 px-3 pt-1 pb-3 md:px-6 md:pb-5"><${Asks} s=${s} /><${Queue} s=${s} />
       ${readOnly ? html`<p class="rounded-2xl bg-soft px-4 py-3 text-sm text-dim">This session was started without sherd, so it can only be read here. To manage it, type /exit in its terminal and reopen it from this page.</p>`
       : !s.waiting && html`<div class="rounded-3xl border border-line bg-page p-2 shadow-sm focus-within:border-ink">
-        <div class="px-2.5 pt-1.5 pb-2"><${Box} files key=${key} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Write the next message. Claude gets it when it is done' : 'Message Claude'} /></div>
+        <div class="px-2.5 pt-1.5 pb-2"><${Box} files key=${key} id="message" focus=${key} value=${text} onInput=${write} onSend=${() => go()} placeholder=${shut(s) ? 'Write to reopen this session and go on' : busy(s) ? 'Tell Claude something while it works' : 'Message Claude'} /></div>
         <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
-          ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when the rest of the list is done" onClick=${list}><${Icon} name="plus" /> Add to list</button>`}
+          ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when it is done with the rest" onClick=${list}><${Icon} name="plus" /> Add to queue</button>`}
           <${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
-  </section>`;
+  </section>${!readOnly && (live(s) || s.tasks?.length > 0) && html`<${Queue} key=${key} s=${s} side />`}</div>`;
 }
 
 const GROUPS = [['needs', 'Needs you'], ['busy', 'Working'], ['idle', 'Ready'], ['cut', 'Interrupted'], ['outside', 'Without sherd'], ['closed', 'Closed']];

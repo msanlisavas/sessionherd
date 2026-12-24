@@ -11,6 +11,10 @@ use std::path::PathBuf;
 const MOST: usize = 50;
 /// Shorter than for other changes: whoever makes a list expects it to go on.
 const QUIET_SECS: u64 = 20;
+/// Long enough for the page to show that the last one is done.
+const SHORT_MS: u64 = 1500;
+/// The page tells every 4 seconds that it is used. The system counts idle time in whole seconds.
+const PAGE_EVERY_MS: u64 = 6000;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +88,18 @@ fn add(tab: &str, text: &str) -> Result<(), String> {
     })
 }
 
+pub fn edit(tab: &str, id: u64, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("there is nothing to do in that".into());
+    }
+    change(tab, |list| {
+        let task = list.iter_mut().find(|t| t.id == id).ok_or("the session has begun with that already")?;
+        task.text = text.into();
+        Ok(())
+    })
+}
+
 /// Puts a task somewhere else in the list, or takes it off.
 pub fn place(tab: &str, id: u64, to: Option<usize>) -> Result<(), String> {
     change(tab, |list| {
@@ -107,12 +123,29 @@ fn free(r: &Record, status: Status) -> bool {
         && !r.halted
 }
 
+fn page_file() -> PathBuf {
+    paths::state().join("page-used")
+}
+
+/// The person is typing or clicking on the page. It says so every few seconds.
+pub fn page_used() {
+    let _ = paths::write_json(&page_file(), &paths::now_ms());
+}
+
+/// Was the last input for the page? Then nobody types in the terminal.
+fn on_the_page(input_idle: Option<u64>, page: u64, now: u64) -> bool {
+    input_idle.is_some_and(|idle| page > 0 && now.saturating_sub(idle * 1000) <= page + PAGE_EVERY_MS)
+}
+
 /// Gives the session the next task if it is done with the last.
 pub fn next_step(r: &Record, input_idle: Option<u64>, now: u64) {
     if !file(&r.tab).exists() || Command::pending(&r.tab).is_some() {
         return;
     }
-    if !free(r, claude::status_now(r)) || !limits::calm(r, input_idle, QUIET_SECS, now) {
+    let page = paths::read_json(&page_file()).unwrap_or(0);
+    let calm = limits::calm(r, input_idle, QUIET_SECS, now)
+        || on_the_page(input_idle, page, now) && now.saturating_sub(r.status_at) > SHORT_MS;
+    if !free(r, claude::status_now(r)) || !calm {
         return;
     }
     let next = change(&r.tab, |list| Ok((!list.is_empty()).then(|| list.remove(0))));
@@ -155,6 +188,13 @@ pub fn run(which: &str, text: &str, clear: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_on_the_page_does_not_hold_the_list() {
+        assert!(on_the_page(Some(0), 100_000, 103_000) && on_the_page(Some(600), 100_000, 700_000));
+        assert!(!on_the_page(Some(0), 100_000, 120_000), "typed somewhere else since");
+        assert!(!on_the_page(Some(0), 0, 3000) && !on_the_page(None, 100_000, 100_000));
+    }
 
     #[test]
     fn the_list_stops_when_somebody_is_needed() {
