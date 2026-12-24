@@ -168,6 +168,7 @@ pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
 /// knows how to close.
 pub fn renew(all: Vec<Record>, carry_on: bool, mode: Option<String>) -> Result<String, String> {
     let end = Instant::now() + Duration::from_secs(15);
+    let shells = terminal::shells(&all);
     let mut closing = Vec::new();
     for r in all {
         let queued = Command::pending(&r.tab).filter(|c| !c.quit);
@@ -196,6 +197,13 @@ pub fn renew(all: Vec<Record>, carry_on: bool, mode: Option<String>) -> Result<S
             queued.send(&r.tab).map_err(|e| e.to_string())?;
         }
         closed.push(r);
+    }
+    // The old tabs go after the new ones are there, or a window with only one tab would close.
+    let new: Vec<String> = closed.iter().map(|r| r.tab.clone()).collect();
+    if !new.is_empty() {
+        terminal::close_tabs(shells, move || {
+            new.iter().all(|tab| record::load(tab).is_some_and(|r| r.alive()))
+        });
     }
     match (closed.is_empty(), problem) {
         (_, Some(problem)) => {

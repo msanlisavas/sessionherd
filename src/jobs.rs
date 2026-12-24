@@ -233,8 +233,12 @@ impl Job {
             Job::Stay { tab } => limits::stay(&tab),
             Job::Close { tabs } => {
                 let quit = Command { quit: true, ..Default::default() };
-                let all = bulk::managed().into_iter().filter(|r| tabs.contains(&r.tab));
-                match all.filter(|r| quit.clone().send(&r.tab).is_ok()).count() {
+                let mut all = bulk::managed();
+                all.retain(|r| tabs.contains(&r.tab));
+                let shells = terminal::shells(&all);
+                all.retain(|r| quit.clone().send(&r.tab).is_ok());
+                terminal::close_tabs(shells, || true);
+                match all.len() {
                     0 => Err("that session was closed already".into()),
                     1 => Ok("Closed. You can reopen it from the list.".into()),
                     n => Ok(format!("Closed {n} sessions. You can reopen them from the list.")),
