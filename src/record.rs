@@ -54,6 +54,8 @@ pub struct Record {
     /// Somebody stopped it in the middle of its work. Its task list waits until they write to it.
     pub halted: bool,
     pub transcript: String,
+    /// Files that the user gave it while it was working.
+    pub given: Vec<String>,
     /// `CLAUDE_CONFIG_DIR` of its account. Empty for the default, nothing in records of older versions.
     pub config_dir: Option<String>,
     /// The conversation has at least one prompt, so `--resume` will find it.

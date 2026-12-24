@@ -42,6 +42,8 @@ pub struct Command {
     pub now: bool,
     /// The user asked for a relaunch, whatever the deputy adds.
     pub refresh: bool,
+    /// A relaunch that was asked for without a message, so it is still due after one was handed over.
+    pub restart: bool,
     pub deputy_message: Option<String>,
     /// When the session stopped for the question the deputy answers. Later stops are other questions.
     pub deputy_for: u64,
@@ -62,6 +64,7 @@ impl Command {
     pub fn send(mut self, tab: &str) -> std::io::Result<()> {
         self.created = now_ms();
         self.refresh |= self.deputy_message.is_none() && !self.quit;
+        self.restart |= self.refresh && self.message.is_none();
         record::locked(tab, || {
             if let Some(old) = Self::pending(tab) {
                 self.model = self.model.take().or(old.model);
@@ -72,6 +75,7 @@ impl Command {
                 self.stop |= old.stop;
                 self.now |= old.now;
                 self.refresh |= old.refresh;
+                self.restart |= old.restart;
                 if self.deputy_message.is_none() {
                     (self.deputy_message, self.deputy_for) = (old.deputy_message, old.deputy_for);
                 }
@@ -99,6 +103,30 @@ impl Command {
             }
             _ => Self::discard(tab),
         });
+    }
+
+    /// Takes out a message that Claude can be told while it works. The rest of the command stays.
+    pub fn take_message(tab: &str) -> Option<String> {
+        if !record::command_path(tab).exists() {
+            return None;
+        }
+        record::locked(tab, || {
+            let mut c = Self::pending(tab)?;
+            if c.stop || c.quit || c.account.is_some() {
+                return None;
+            }
+            // Slash commands only work as a prompt, and Claude Code cuts what is longer.
+            let message =
+                c.message.take_if(|m| !m.trim_start().starts_with('/') && m.chars().count() < 9000)?;
+            let changes = [&c.model, &c.effort, &c.mode, &c.deputy_message].iter().any(|v| v.is_some());
+            if changes || c.restart {
+                paths::write_json(&record::command_path(tab), &c).ok()?;
+            } else {
+                fs::remove_file(record::command_path(tab)).ok()?;
+            }
+            Some(message)
+        })
+        .ok()?
     }
 
     /// Reads and removes the command in one step, so nothing is done twice or lost.

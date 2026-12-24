@@ -154,6 +154,10 @@ fn records(root: &Path) -> Vec<Value> {
         .collect()
 }
 
+fn json_of(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
 fn kill(pid: u64) {
     let pid = pid.to_string();
     let mut c = if cfg!(windows) {
@@ -1773,11 +1777,20 @@ fn tasks_are_done_one_after_the_other_until_a_question() {
     let list = |name: &str| w.root.join("state").join("tasks").join(format!("{name}.json"));
     assert!(!list(&tab).exists());
 
+    // Changed in its place.
+    w.tell("a", "prompt more");
+    assert_eq!(w.sherd(&["task", "my work; ö", "typo"]).0, 0);
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let id = json_of(&list(&tab))[0]["id"].clone();
+    page.run(json!({"do": "edit-task", "tab": tab, "id": id, "text": "fixed"}));
+    assert_eq!(json_of(&list(&tab))[0]["text"], "fixed");
+    page.run(json!({"do": "place-task", "tab": tab, "id": id, "to": null}));
+
     // Stopping it is not the same as being done, and closing it does not lose the list.
     w.tell("a", "prompt a mistake");
     assert_eq!(w.sherd(&["task", "my work; ö", "fourth"]).0, 0);
-    let mut page = Page::new(&w);
-    page.enter();
     page.run(json!({"do": "send", "tabs": [tab], "stop": true, "now": true}));
     w.ready("a", 4);
     sleep(Duration::from_secs(4));
@@ -1785,6 +1798,49 @@ fn tasks_are_done_one_after_the_other_until_a_question() {
     let id = w.session()["session_id"].as_str().unwrap().to_string();
     w.order("a", "exit");
     until("the list is kept", || list(&id).exists());
+}
+
+#[test]
+fn a_working_session_is_told_a_message_after_its_step() {
+    let mut w = World::new("steer");
+    start_quick(&mut w, "a");
+    w.tell("a", "prompt long job");
+    let tab = w.session()["tab"].clone();
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let send = |job: Value| {
+        let mut all = json!({"do": "send", "tabs": [tab], "now": true});
+        all.as_object_mut().unwrap().extend(job.as_object().unwrap().clone());
+        page.run(all)
+    };
+    let command = w.root.join("state").join("commands").join(format!("{}.json", tab.as_str().unwrap()));
+    let told = || w.log("a").lines().filter(|l| l.starts_with("hook PostToolUse")).count();
+    w.tell("a", "edit x.rs");
+    assert_eq!(told(), 0);
+
+    send(json!({"message": "use @\"/x/plan b.md\""}));
+    w.tell("a", "edit x.rs");
+    assert!(w.log("a").contains(r#"use @\"/x/plan b.md\""#), "{}", w.log("a"));
+    assert!(!command.exists(), "nothing is left to restart for");
+    w.tell("a", "edit x.rs");
+    assert_eq!(told(), 1, "told once");
+    // The file came from the user, others still need a yes.
+    w.tell("a", r#"permit {"tool_name": "Read", "tool_input": {"file_path": "/x/plan b.md"}}"#);
+    until("the file to be allowed", || w.log("a").contains(r#""behavior":"allow""#));
+
+    // A change waits for the end, and so does a slash command.
+    send(json!({"model": "opus", "message": "and this"}));
+    w.tell("a", "edit x.rs");
+    assert_eq!(told(), 2);
+    assert_eq!(w.launches("a").len(), 1);
+    send(json!({"message": "/compact"}));
+    w.tell("a", "edit x.rs");
+    assert_eq!(told(), 2);
+    w.tell("a", "stop Done.");
+    w.ready("a", 2);
+    let last = w.launches("a").pop().unwrap();
+    assert!(last.contains(&"opus".into()) && last.last().unwrap() == "/compact", "{last:?}");
 }
 
 #[test]

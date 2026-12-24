@@ -1,6 +1,7 @@
 //! A conversation as the browser page shows it, read in parts from the file Claude Code keeps.
 use crate::{
     claude, closed, flags,
+    hook::WROTE,
     record::{self, Record},
     statusline::Used,
 };
@@ -150,6 +151,13 @@ fn read_entry(entry: &Value, part: &mut Part) {
         "attachment" if entry["attachment"]["type"] == "queued_command" => {
             if let Some(text) = entry["attachment"]["prompt"].as_str() {
                 typed(text).into_iter().for_each(add);
+            }
+        }
+        // Handed over by our hook while Claude was working.
+        "attachment" if entry["attachment"]["type"] == "hook_additional_context" => {
+            let texts = entry["attachment"]["content"].as_array().into_iter().flatten();
+            for text in texts.filter_map(|t| Some(t.as_str()?.split_once(WROTE)?.1)) {
+                typed(text).into_iter().for_each(&mut add);
             }
         }
         _ => {}
@@ -330,6 +338,13 @@ mod tests {
         assert!(part.items[2]["input"]["command"].as_str().unwrap().len() < 5000);
         assert_eq!(last(&path).0.unwrap()["text"], "/compact");
         assert_eq!((part.from, part.to), (0, all.len() as u64), "the half line waits");
+
+        let told = json!([format!("A warning.\n\n{WROTE}Use <b>tabs</b>")]);
+        let told = entry(
+            json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": told}}),
+        );
+        fs::write(&path, format!("{first}{told}")).unwrap();
+        assert_eq!(read(&path, Want::End).unwrap().items[1]["text"], "Use <b>tabs</b>");
 
         fs::write(&path, format!("{all}{first}")).unwrap();
         let news = read(&path, Want::Since(part.to)).unwrap();

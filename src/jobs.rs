@@ -27,7 +27,7 @@ pub enum Job {
         /// The account that goes on with the conversation.
         account: Option<String>,
         message: Option<String>,
-        /// Interrupts what the session is doing. Otherwise a working session gets it when it is done.
+        /// Interrupts what the session is doing. Otherwise a working session gets it after its current step.
         #[serde(default)]
         stop: bool,
         /// Does not wait until the keyboard was quiet for a while.
@@ -47,6 +47,11 @@ pub enum Job {
     /// Puts something on the list of a session, which it does when it is done with the rest.
     AddTask {
         tab: String,
+        text: String,
+    },
+    EditTask {
+        tab: String,
+        id: u64,
         text: String,
     },
     /// Puts a task somewhere else in the list, or takes it off.
@@ -221,11 +226,15 @@ impl Job {
                 let all = bulk::managed();
                 let r = all.iter().find(|r| r.tab == tab).ok_or("that session was closed")?;
                 tasks::add_to(r, &text)?;
-                Ok("On the list".into())
+                Ok("In the queue".into())
+            }
+            Job::EditTask { tab, id, text } => {
+                tasks::edit(&tab, id, &text)?;
+                Ok("Changed".into())
             }
             Job::PlaceTask { tab, id, to } => {
                 tasks::place(&tab, id, to)?;
-                Ok(if to.is_some() { "Moved" } else { "Taken off the list" }.into())
+                Ok(if to.is_some() { "Moved" } else { "Taken off the queue" }.into())
             }
             Job::KeepMessage { text, keep } => groups::keep_message(&text, keep),
             Job::Group { sessions, name } => groups::put(&sessions, &name),

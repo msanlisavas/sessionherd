@@ -17,7 +17,7 @@ const EVENTS: &[(&str, Option<&str>, u64)] = &[
     ("SessionStart", None, 10),
     ("UserPromptSubmit", None, 10),
     ("PreToolUse", Some("AskUserQuestion"), deputy::HOLD_SECS + 30),
-    ("PostToolUse", Some("Edit|Write|NotebookEdit"), 10),
+    ("PostToolUse", None, 10),
     ("PermissionRequest", None, asks::WAIT_SECS + deputy::HOLD_SECS + 60),
     ("Stop", None, 10),
     ("StopFailure", None, 10),

@@ -2,6 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.4.5 - 2026-12-24
+
+- A message to a session that is working reaches Claude after the step it is on, as in the terminal. It used to wait until everything was done. Files that come with it are read without asking
+- The page has a queue beside each conversation, for what Claude should do next: add, change, drag, remove, or send one right away
+- A queue goes on about two seconds after Claude is done while you use the page. It used to wait until nobody had typed for 20 seconds
+
 ## 0.4.4 - 2026-12-24
 
 - Closing or reopening a session on the page also closes its terminal tab, which used to stay open with an empty prompt. A tab in which something else is still running stays

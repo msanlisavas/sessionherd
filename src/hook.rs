@@ -3,12 +3,18 @@ use crate::{
     accounts, asks, claude, deputy, edits, groups, limits, names,
     paths::{now_ms, tail},
     record::{self, Record, Status},
+    wrapper::Command,
 };
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
 
 /// Set for claude by the wrapper. Sessions without it are not ours.
 pub const TAB_VAR: &str = "SESSIONHERD_TAB";
+
+/// Comes before what the user wrote while Claude was working. The page knows the message by it.
+pub const WROTE: &str =
+    "The user wrote this in sherd while you were working. Take it into account from here on, \
+    then go on with what you were doing unless it says otherwise:\n\n";
 
 pub fn run() {
     // Also for `claude -p`, which is not one of our tabs.
@@ -23,11 +29,21 @@ pub fn run() {
     let Ok(event) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
         return;
     };
-    // Comes after every edit and changes nothing in the record.
+    // Comes after every step.
     if event["hook_event_name"] == "PostToolUse" {
-        if let Some(answer) = edits::on_edit(&event) {
+        let edited = matches!(event["tool_name"].as_str(), Some("Edit" | "Write" | "NotebookEdit"));
+        let warning = edited.then(|| edits::on_edit(&event)).flatten();
+        if let Some(answer) = with_message(&tab, &event, warning) {
             println!("{answer}");
         }
+        return;
+    }
+    // Nobody is asked, so the session does not wait either.
+    if event["hook_event_name"] == "PermissionRequest"
+        && record::load(&tab)
+            .is_some_and(|r| event["session_id"] == r.session_id.as_str() && reads_given(&r, &event))
+    {
+        println!("{}", permitted(&event["tool_input"], true, ""));
         return;
     }
     let limit = (event["hook_event_name"] == "StopFailure" && event["error"] == "rate_limit")
@@ -49,6 +65,49 @@ pub fn run() {
             println!("{answer}");
         }
     }
+}
+
+/// Adds what the user wrote in the meantime to what Claude is told after a step.
+fn with_message(tab: &str, event: &Value, answer: Option<Value>) -> Option<Value> {
+    // The steps of an agent are not seen by the Claude that the user writes to.
+    if event["agent_id"].is_string() || !record::command_path(tab).exists() {
+        return answer;
+    }
+    let ours = record::load(tab).is_some_and(|r| event["session_id"] == r.session_id.as_str() && !r.deputy);
+    let Some(message) = ours.then(|| Command::take_message(tab)).flatten() else {
+        return answer;
+    };
+    let files = files_in(&message);
+    if !files.is_empty() {
+        record::update(tab, |r| {
+            r.given.extend(files);
+            let old = r.given.len().saturating_sub(100);
+            r.given.drain(..old);
+            true
+        });
+    }
+    let mut answer =
+        answer.unwrap_or_else(|| json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}}));
+    let told = &mut answer["hookSpecificOutput"]["additionalContext"];
+    let before = told.as_str().map(|t| format!("{t}\n\n")).unwrap_or_default();
+    *told = json!(format!("{before}{WROTE}{message}"));
+    Some(answer)
+}
+
+/// The files a message names as `@"path"`.
+fn files_in(message: &str) -> Vec<String> {
+    message.split("@\"").skip(1).filter_map(|p| Some(p.split_once('"')?.0.to_string())).collect()
+}
+
+/// Claude Code reads files that a prompt names without asking. One that came with a message in between is
+/// just as much the user's.
+fn reads_given(r: &Record, event: &Value) -> bool {
+    let same = |a: &str, b: &str| match cfg!(windows) {
+        true => a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/")),
+        false => a == b,
+    };
+    event["tool_name"] == "Read"
+        && event["tool_input"]["file_path"].as_str().is_some_and(|f| r.given.iter().any(|g| same(g, f)))
 }
 
 fn field(event: &Value, name: &str) -> String {
@@ -81,6 +140,7 @@ pub fn apply(r: &mut Record, event: &Value) -> bool {
         r.limit = None;
         r.halted = false;
         r.left = None;
+        r.given.clear();
     }
     for (value, slot) in
         [(field(event, "cwd"), &mut r.cwd), (field(event, "transcript_path"), &mut r.transcript)]
@@ -297,6 +357,18 @@ mod tests {
         apply(&mut r, &event("a", "PostModelSwitch", json!({"source": "auto", "requested_model": null})));
         apply(&mut r, &event("a", "PostModelSwitch", json!({"source": "resume", "requested_model": "old"})));
         assert_eq!(r.model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn only_files_that_came_with_a_message_are_read_without_asking() {
+        let given = files_in("Look at @\"/a b/c.png\" and\n@\"/d.txt\" @\"half");
+        assert_eq!(given, ["/a b/c.png", "/d.txt"]);
+        let r = Record { given, ..Default::default() };
+        let ask = |tool: &str, file: &str| {
+            event("a", "PermissionRequest", json!({"tool_name": tool, "tool_input": {"file_path": file}}))
+        };
+        assert!(reads_given(&r, &ask("Read", "/a b/c.png")));
+        assert!(!reads_given(&r, &ask("Edit", "/a b/c.png")) && !reads_given(&r, &ask("Read", "/a b/other")));
     }
 
     #[test]
