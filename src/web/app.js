@@ -236,12 +236,32 @@ async function send(list, text, more = {}) {
 }
 
 /** Changes the mode, model or effort. */
+/** A tab goes on with the sherd it was opened with. For what that one cannot do, the session gets a new tab. */
+function renew(list, what, { mode, carryOn = true } = {}) {
+  const one = list.length === 1;
+  const [it, has] = one ? ['It', 'it has'] : ['They', 'they have'];
+  const about = [
+    what && `${it} ${one ? 'was' : 'were'} opened with an older sherd, which cannot ${what}.`,
+    `${it} ${one ? 'closes and opens' : 'close and open'} again in a new terminal tab. The conversation is kept, and you can close the old tab.`,
+    list.some(busy) && (carryOn ? 'Claude is interrupted, and goes on in the new tab.' : 'Claude stops what it is doing.'),
+    list.some(s => s.status === 'background') && `Commands that ${has} left running in the background end.`,
+  ];
+  sure(`Reopen ${one ? nameOf(list[0]) : many(list.length, 'session')}?`, about.filter(Boolean).join(' '), 'Reopen',
+    () => run({ do: 'renew', tabs: list.map(s => s.tab), carryOn, mode: mode || '' }));
+}
+const older = (list, by) => list.filter(s => s.old >= by);
+
 function change(list, field, value) {
   const names = { mode: modeName(value), model: value, effort: `${value} effort` };
   const go = async () => {
     // A session that waits for an answer cannot be restarted.
     const free = list.filter(s => live(s) && !s.waiting);
     if (!free.length) return note('Answer the open question first, then change this', true);
+    const old = field === 'mode' ? older(free, 2) : [];
+    // After this one the dialog is closed.
+    if (old.length) setTimeout(() => renew(old, 'change the mode', { mode: value }));
+    for (const s of old) free.splice(free.indexOf(s), 1);
+    if (!free.length) return ' ';
     if (await run({ do: 'send', tabs: free.map(s => s.tab), [field]: value, now: true }, true)) {
       const later = free.filter(busy).length;
       note(`${free.length > 1 ? many(free.length, 'session') : nameOf(free[0])}: ${names[field]}${later ? ', once Claude is done' : ''}`);
@@ -259,11 +279,14 @@ const group = list => set({ dialog: {
   run: f => run({ do: 'group', sessions: list.map(s => s.session).filter(Boolean), name: f.name }),
 } });
 
-const moveTo = (list, account) => sure(`Go on with the account ${account}?`,
+const moveTo = (list, account) => older(list, 1).length ? renew(older(list, 1), 'move to another account') : sure(`Go on with the account ${account}?`,
   `The conversation is copied to ${account}. From then on that account can read all of it, and so can the administrators if it belongs to an organization.`, 'Move', () => run({ do: 'send', tabs: list.map(s => s.tab), account, now: true }));
 
-const stop = list => run({ do: 'send', tabs: list.map(s => s.tab), stop: true, now: true }, true)
-  .then(ok => ok && note('Stopped'));
+async function stop(list) {
+  const [old, free] = [older(list, 2), list.filter(s => s.old < 2)];
+  if (free.length && await run({ do: 'send', tabs: free.map(s => s.tab), stop: true, now: true }, true)) note('Stopped');
+  if (old.length) renew(old, 'stop Claude from here', { carryOn: false });
+}
 
 function close(list) {
   const working = list.filter(busy).length;
@@ -680,6 +703,7 @@ const Tick = ({ s }) => html`<input type="checkbox" class="size-4 shrink-0 accen
 const moreItems = s => [
   { name: 'Rename', run: () => rename(s) },
   live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
+  s.old > 0 && !s.waiting && { name: 'Reopen with the new sherd', about: 'Same conversation, in a new tab', run: () => renew([s]) },
   live(s) && !s.waiting && state.accounts.length > 0 && { name: 'Move to another account...', run: () => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Which account goes on with this?</h2>
     <div class="space-y-1.5">${state.accounts.filter(a => a !== (s.account || 'default')).map(a => html`<button type="button" class="block w-full rounded-xl border border-line px-3 py-2 text-left hover:border-ink" onClick=${() => moveTo([s], a)}>${a}</button>`)}</div>
     <div class="flex justify-end"><button type="button" class="btn" onClick=${end}>Cancel</button></div></div>` } }) },
@@ -726,7 +750,12 @@ const Section = ({ title, about, action, children }) => html`<section class="mt-
 
 function Notices() {
   const box = (text, button) => html`<div class="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-soft px-4 py-3 text-sm"><span class="flex-1">${text}</span>${button}</div>`;
-  return html`${!state.setUp && box('sherd is not connected to Claude Code yet. Type sherd install in a terminal, then open new terminals.')}
+  const old = older(state.sessions, 1);
+  const free = old.filter(s => !busy(s) && !s.waiting && s.status !== 'background');
+  const last = old.length - free.length;
+  return html`${old.length > 0 && box(`${many(old.length, 'session')} ${old.length > 1 ? 'were' : 'was'} opened with an older sherd, so not everything works with ${old.length > 1 ? 'them' : 'it'}.${last ? ` ${free.length ? `${last} of them` : old.length > 1 ? 'They' : 'It'} can be reopened when Claude is done.` : ''}`,
+      free.length > 0 && html`<button type="button" class="btn btn-sm" onClick=${() => renew(free)}>Reopen ${free.length > 1 ? free.length : nameOf(free[0])}</button>`)}
+    ${!state.setUp && box('sherd is not connected to Claude Code yet. Type sherd install in a terminal, then open new terminals.')}
     ${state.expiring > 0 && box(`Claude Code deletes ${many(state.expiring, 'old conversation')} within 3 days.`, html`<button type="button" class="btn btn-sm" onClick=${() => set({ page: 'history' })}>Keep them longer</button>`)}`;
 }
 
@@ -874,7 +903,7 @@ function Thread({ s, chat, earlier }) {
       : html`<div class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
     ${waiting.map(m => html`<${You} text=${m.text} faint about="Sending" />`)}
     ${queued?.message && html`<${You} text=${queued.message} faint about=${html`Sent when Claude is done
-      <button type="button" class="underline hover:text-ink" onClick=${() => run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>Interrupt and send now</button>
+      <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>Interrupt and send now</button>
       <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
     ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
     ${busy(s) && html`<div class="flex items-center gap-2.5 text-sm text-dim"><${Dot} s=${s} />${statusText(s)}</div>`}
@@ -959,7 +988,7 @@ function Chat({ s }) {
     if (!await send([s], text, more)) write(text);
   };
   const used = chat?.tokens;
-  const list = async () => { if (!ready()) return; const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
+  const list = async () => { if (!ready()) return; if (s.old) return renew([s], 'keep a list of tasks'); const t = text; write(''); if (!await run({ do: 'add-task', tab: s.tab, text: t }, true)) write(t); };
   const readOnly = s.group === 'outside';
   return html`<section class="flex min-w-0 flex-1 flex-col" aria-label=${nameOf(s)} data-files="">
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">

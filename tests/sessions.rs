@@ -1396,6 +1396,34 @@ fn the_page_steers_sessions() {
 }
 
 #[test]
+fn a_tab_of_an_older_version_is_opened_again() {
+    let mut w = World::new("page-renew");
+    w.start("a", &["run", "--model", "opus"]);
+    w.ready("a", 1);
+    w.tell("a", "prompt long job");
+    let old = w.session();
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    page.run(json!({"do": "send", "tabs": [old["tab"]], "message": "and then this", "now": true}));
+    page.run(json!({"do": "renew", "tabs": [old["tab"]], "carryOn": true, "mode": "plan"}));
+
+    // There is no terminal here that could open it.
+    let all = records(&w.root);
+    assert_eq!(all.len(), 1);
+    let new = &all[0];
+    assert_ne!(new["tab"], old["tab"]);
+    for same in ["session_id", "cwd", "model"] {
+        assert_eq!(new[same], old[same], "{same}");
+    }
+    assert_eq!(new["permission_mode"], "plan");
+    w.start("b", &["resume", new["tab"].as_str().unwrap(), "--continue"]);
+    w.ready("b", 1);
+    let args = &w.launches("b")[0];
+    assert!(args.last().unwrap().ends_with("and then this") && args.last().unwrap().len() > 20, "{args:?}");
+}
+
+#[test]
 fn the_page_does_not_need_its_terminal() {
     let w = World::new("page-apart");
     let mut command = w.command("cli", &["ui", "--background", "--address"]);
