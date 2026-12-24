@@ -8,7 +8,7 @@ let state = null;
 let over = null;
 let draw = () => {};
 const ui = {
-  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, notes: [], palette: false, team: null, query: '', old: null, side: 'queue', project: null,
+  page: 'overview', session: null, show: 'all', find: '', picked: new Set(), dialog: null, over: null, notes: [], palette: false, team: null, query: '', old: null, side: 'queue', project: null,
 };
 const set = change => { Object.assign(ui, change); draw(); };
 /** Text that was typed but not sent, by conversation. */
@@ -314,6 +314,7 @@ const expect = () => { expected = { known: new Set(state.sessions.filter(live).m
 // ---- Small parts ----
 
 const ICONS = {
+  mic: ['M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z', 'M19 10v2a7 7 0 0 1-14 0v-2', 'M12 19v3'],
   note: ['M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8z', 'M15 3v6h6', 'M7 13h8', 'M7 17h5'],
   clip: ['m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48'],
   file: ['M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z', 'M14 2v5h6'],
@@ -508,6 +509,86 @@ const Files = ({ text, remove }) => {
     ${pictures.has(f.path) ? html`<img src=${pictures.get(f.path)} alt="" class="size-8 rounded-lg object-cover" />` : html`<span class="flex size-8 items-center justify-center text-dim"><${Icon} name="file" /></span>`}
     <span class=${cx('min-w-0 max-w-52 truncate', !remove && 'pr-1.5')}>${f.name}</span>${remove && html`<button type="button" class="icon size-7!" title="Remove" aria-label=${`Remove ${f.name}`} onClick=${() => remove(f)}><${Icon} name="x" c="size-3.5" /></button>`}</li>`)}</ul>`;
 };
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const SPOKEN = ['ar', 'zh-CN', 'nl-NL', 'en-US', 'en-GB', 'fr-FR', 'de-DE', 'hi-IN', 'id-ID', 'it-IT', 'ja-JP', 'ko-KR', 'pl-PL', 'pt-BR', 'pt-PT', 'ru-RU', 'es-ES', 'es-MX', 'tr-TR', 'uk-UA', 'vi-VN'];
+const languageName = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code); } catch { return code; } };
+
+/** Says where the sound goes before the microphone is used for the first time. Also changes the language.
+ * `then` comes when the dialog is closed, because nothing behind it can have the focus. */
+function voiceLanguage(then) {
+  const wish = state.voice || navigator.language;
+  const mine = SPOKEN.find(l => l === wish) || SPOKEN.find(l => l.split('-')[0] === wish.split('-')[0]) || wish;
+  const options = [...new Set([mine, ...SPOKEN])].map(l => [l, languageName(l)]).sort((a, b) => (b[0] === mine) - (a[0] === mine) || a[1].localeCompare(b[1]));
+  set({ over: {
+    title: 'Speak instead of typing', button: state.voice ? 'Save' : 'Use the microphone',
+    about: 'Your browser turns what you say into text, and nothing is sent to Claude until you send it.\n\nMost browsers have this done by their maker: Chrome sends the sound to Google, Edge to Microsoft. So type passwords, keys and other secrets instead of saying them.',
+    fields: [{ id: 'lang', label: 'Language you speak', options }],
+    run: async f => { const done = await run({ do: 'voice', lang: f.lang }, true); if (done !== null && then) setTimeout(then, 60, f.lang); return done; },
+  } });
+}
+
+const HEARD = {
+  'not-allowed': 'The browser does not let this page use the microphone. Allow it next to the address of the page',
+  'service-not-allowed': 'This browser does not allow turning speech into text',
+  'audio-capture': 'No microphone was found',
+  network: 'The browser could not reach its service for turning speech into text',
+  'language-not-supported': 'This browser does not know that language. Choose another one with Ctrl+K, "Voice language"',
+};
+/** The box that a button belongs to. */
+const boxOf = el => el.querySelector('textarea') || boxOf(el.parentElement);
+/** Only one box listens at a time. */
+let listening = null;
+
+function Mic({ value, onInput, small }) {
+  const [on, setOn] = useState(false);
+  const now = useRef();
+  const mine = useRef();
+  const button = useRef();
+  now.current = { value, onInput };
+  useEffect(() => () => mine.current?.abort(), []);
+  // Sent, or emptied.
+  useEffect(() => { if (on && !value && mine.current?.wrote) mine.current.abort(); }, [value]);
+  if (!Recognition) return null;
+  const start = lang => {
+    listening?.abort();
+    const box = boxOf(button.current);
+    box.focus();
+    box.setSelectionRange(box.value.length, box.value.length);
+    const r = new Recognition();
+    const first = wordsOf(now.current.value);
+    let [before, from, last, over] = [first, 0, first, false];
+    Object.assign(r, { lang, continuous: true, interimResults: true });
+    const end = () => { over = true; if (listening === r) listening = null; if (mine.current === r) { mine.current = null; setOn(false); } };
+    const abort = r.abort.bind(r);
+    r.abort = () => { end(); abort(); };
+    r.onresult = e => {
+      if (over) return;
+      const words = wordsOf(now.current.value);
+      // Something was typed in the meantime: go on after it, with what is said from here on.
+      if (words !== last) [before, from] = [words, e.resultIndex];
+      const said = [...e.results].slice(from).map(x => x[0].transcript.trim()).filter(Boolean).join(' ');
+      last = before + (before && said && !/\s$/.test(before) ? ' ' : '') + said;
+      r.wrote = last !== '';
+      // Whoever types at the end stays there.
+      const caret = box.selectionStart === box.value.length ? null : box.selectionStart;
+      now.current.onInput(withFiles(last, filesIn(now.current.value)));
+      requestAnimationFrame(() => box.setSelectionRange(caret ?? box.value.length, caret ?? box.value.length));
+    };
+    r.onerror = e => { if (!over && HEARD[e.error]) note(HEARD[e.error], true); };
+    r.onend = end;
+    listening = mine.current = r;
+    try { r.start(); setOn(true); } catch (e) { end(); note(e.message, true); }
+  };
+  const click = () => {
+    if (!on) return state.voice ? start(state.voice) : voiceLanguage(start);
+    mine.current?.stop();
+    // Enter sends what was said.
+    boxOf(button.current).focus();
+  };
+  const name = on ? 'Stop listening' : 'Speak';
+  return html`<button ref=${button} type="button" class=${cx('icon', small ? 'size-7!' : 'size-9!', on && 'bg-bad/10! text-bad! motion-safe:animate-pulse')} title=${on ? name : `Speak instead of typing${state.voice ? `, in ${languageName(state.voice)}` : ''}`} aria-label=${name} aria-pressed=${String(on)} onClick=${click}><${Icon} name="mic" c=${small ? 'size-4' : 'size-4.5'} /></button>`;
+}
 
 function Clip({ value, onInput, small }) {
   const add = useFiles(value, onInput);
@@ -736,7 +817,7 @@ function Reply({ s }) {
   const go = async () => { if (!text.trim()) return; const t = text; write(''); if (!await send([s], t)) write(t); };
   return html`<div class="flex items-end gap-1.5 rounded-2xl border border-line py-1 pr-1 pl-3 text-sm focus-within:border-ink" onClick=${e => e.stopPropagation()}>
     <div class="min-w-0 flex-1 py-1"><${Box} files value=${text} onInput=${write} onSend=${go} placeholder=${busy(s) ? 'Message Claude while it works' : 'Reply'} label=${`Message to ${nameOf(s)}`} /></div>
-    <${Clip} small value=${text} onInput=${write} /><button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
+    <${Mic} small value=${text} onInput=${write} /><${Clip} small value=${text} onInput=${write} /><button type="button" aria-label="Send" class="inline-flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${go}><${Icon} name="up" /></button></div>`;
 }
 
 function Card({ s }) {
@@ -834,7 +915,7 @@ function Bulk() {
   const go = async () => { if (text.trim() && await send(list, text)) setText(''); };
   return html`<div class="fixed inset-x-3 bottom-18 z-20 mx-auto max-w-3xl rounded-3xl border border-line bg-page p-3 shadow-2xl md:bottom-6 md:left-60" role="region" aria-label="Selected sessions" data-files="">
     <div class="flex items-end gap-2 px-1.5"><div class="min-w-0 flex-1 py-1.5"><${Box} files value=${text} onInput=${setText} onSend=${go} placeholder=${`Message ${many(list.length, 'session')}`} /></div>
-      <${Clip} value=${text} onInput=${setText} /><${Saved} text=${text} use=${t => send(list, t)} /><button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
+      <${Mic} value=${text} onInput=${setText} /><${Clip} value=${text} onInput=${setText} /><${Saved} text=${text} use=${t => send(list, t)} /><button type="button" class="btn btn-main" disabled=${!text.trim()} onClick=${go}>Send to all</button></div>
     <div class="mt-1.5 flex flex-wrap items-center gap-1">${up.length > 0 && html`<${Settings} list=${up} up />`}
       ${up.some(busy) && html`<button type="button" class="pick" onClick=${() => stop(up.filter(busy))}>Stop</button>`}
       ${up.length > 0 && html`<button type="button" class="pick" onClick=${() => run({ do: 'send', tabs: up.map(s => s.tab), now: true })}>Restart</button><button type="button" class="pick text-bad" onClick=${() => close(up)}>Close</button>`}
@@ -991,7 +1072,7 @@ function NoteList({ p, give }) {
         about=${t.used > 0 && `Given to Claude ${ago(t.used) === 'now' ? 'just now' : `${ago(t.used)} ago`}`} remove=${() => sure('Delete this note?', plainText(t.text).slice(0, 200), 'Delete', () => place(t.id, null))} change=${text => run({ do: 'edit-note', folder: p.path, id: t.id, text }, true)}>${give(t, () => used(t))}<//>`)}</ol>`
       : html`<p class="px-1 text-sm text-dim">Ideas, bugs, things to do later. They stay with ${p.name}, whichever session you are in, until you give one to Claude or delete it.</p>`}</div>
     <div class="m-3 mt-0 rounded-2xl border border-line p-2 pl-3 text-sm focus-within:border-ink"><div class="py-1"><${Box} value=${text} onInput=${write} onSend=${add} placeholder=${`Note for ${p.name}`} label="New note" /></div>
-      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`;
+      <div class="flex items-center justify-end gap-1"><${Mic} small value=${text} onInput=${write} /><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`;
 }
 
 /** What is beside a conversation: what comes next in it, and the notes of its project. */
@@ -1046,7 +1127,7 @@ function Queue({ s, side }) {
   return html`${all.length > 0 && html`<p class="px-4 pb-2 text-xs text-dim">${heldBy(s)}</p>`}
     <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-3">${all.length ? list : html`<p class="px-1 text-sm text-dim">Write down what Claude should do next. It starts each one when the one before is done, and waits if it needs you.</p>`}<div ref=${end} /></div>
     ${live(s) && html`<div data-files="" class="m-3 mt-0 rounded-2xl border border-line p-2 pl-3 text-sm focus-within:border-ink"><div class="py-1"><${Box} files value=${text} onInput=${write} onSend=${add} placeholder=${all.length || busy(s) ? 'And after that?' : 'What should Claude do?'} label="Add to the queue" /></div>
-      <div class="flex justify-end"><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`}`;
+      <div class="flex items-center justify-end gap-1"><${Mic} key=${keyOf(s)} small value=${text} onInput=${write} /><button type="button" class="btn btn-sm" disabled=${!text.trim()} onClick=${add}><${Icon} name="plus" /> Add</button></div></div>`}`;
 }
 
 const LINE = { '+': 'bg-good/10 text-good', '-': 'bg-bad/10 text-bad', '@': 'bg-soft text-dim' };
@@ -1127,7 +1208,7 @@ function Chat({ s }) {
         <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
           ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when it is done with the rest" onClick=${list}><${Icon} name="plus" /> Add to queue</button>`}
-          <${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} project=${s.project} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
+          <${Mic} key=${'mic ' + key} value=${text} onInput=${write} /><${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} project=${s.project} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
   </section>${!readOnly && html`<${Side} key=${key} s=${s} />`}</div>`;
 }
@@ -1160,8 +1241,9 @@ function Chats() {
 const sure = (title, about, button, run) => set({ dialog: { title, about, button, run, danger: true } });
 const prompt = (title, label, button, run) => set({ dialog: { title, button, fields: [{ id: 'value', label }], run: f => run(f.value) } });
 
-function Dialog() {
-  const d = ui.dialog;
+/** `over` is one above another, which keeps what was typed there. */
+function Dialog({ at = 'dialog' }) {
+  const d = ui[at];
   const el = useRef();
   const [busyNow, setBusy] = useState(false);
   useEffect(() => {
@@ -1169,7 +1251,7 @@ function Dialog() {
     if (d) (el.current.querySelector('[data-first]') || el.current.querySelector('input, textarea'))?.focus();
   }, [d]);
   if (!d) return null;
-  const end = () => set({ dialog: null });
+  const end = () => set({ [at]: null });
   const submit = async e => {
     e.preventDefault();
     const values = Object.fromEntries(new FormData(e.target));
@@ -1177,7 +1259,7 @@ function Dialog() {
     setBusy(true);
     const done = d.run ? await d.run(values) : true;
     setBusy(false);
-    if (done !== null && done !== false && ui.dialog === d) end();
+    if (done !== null && done !== false && ui[at] === d) end();
   };
   return html`<dialog ref=${el} class="m-auto w-[min(34rem,calc(100vw-2rem))] rounded-3xl border border-line bg-page p-0 text-ink shadow-2xl backdrop:bg-black/40" onClose=${end} onClick=${e => { if (e.target === el.current) end(); }}>
     ${d.body ? html`<${d.body} end=${end} />` : html`<form class="space-y-4 p-6" onSubmit=${submit}>
@@ -1230,7 +1312,7 @@ function NewSession({ end }) {
   return html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">New session</h2>
     <${Folders} chosen=${folder} choose=${setFolder} />
     ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink" data-files=""><div class="px-2 pt-1 pb-2"><${Box} files focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder="What should Claude do? (optional)" /></div>
-      <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /><span class="flex-1" /><${Clip} value=${text} onInput=${setText} /></div></div>
+      <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /><span class="flex-1" /><${Mic} value=${text} onInput=${setText} /><${Clip} value=${text} onInput=${setText} /></div></div>
       <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="size-4 accent-ink" checked=${last} onChange=${e => setLast(e.target.checked)} />Go on with the last conversation in this folder</label>`}
     <div class="flex justify-end gap-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button type="button" class="btn btn-main" disabled=${!folder || busyNow} onClick=${go}>${busyNow ? 'Starting...' : 'Start'}</button></div></div>`;
 }
@@ -1286,6 +1368,7 @@ function Palette() {
     ...(live1.length ? state.models.filter(m => m !== 'other...').map(m => ({ name: `Use ${m} in all open sessions`, icon: 'check', run: () => change(live1, 'model', m) })) : []),
     live1.some(busy) && { name: 'Stop everything that works', icon: 'stop', run: () => stop(live1.filter(busy)) },
     state.update && { name: `Update sherd to ${state.update}`, icon: 'up', run: updateNow },
+    Recognition && { name: 'Voice language', about: state.voice ? languageName(state.voice) : 'Speak instead of typing', icon: 'mic', run: () => voiceLanguage() },
     { name: state.away ? 'End away mode' : 'Start away mode', icon: 'moon', run: away },
   ].filter(Boolean);
   const words = text.toLowerCase().split(/\s+/).filter(Boolean);
@@ -1504,7 +1587,7 @@ function App() {
       <button type="button" class=${cx('flex h-9 items-center gap-2.5 rounded-xl px-3 text-sm hover:bg-soft', state.away ? 'bg-busy/10 font-medium text-busy' : 'text-dim')} onClick=${away}><${Icon} name="moon" />${state.away ? "I'm back" : 'Away mode'}</button><${Version} c="mt-1" /></aside>
     <main class="flex min-w-0 flex-1 flex-col overflow-y-auto pb-14 md:pb-0" key=${ui.page === 'search' ? 'search ' + ui.query : ui.page}><${View} /></main>
     <nav aria-label="Pages" class=${cx('fixed inset-x-0 bottom-0 z-10 border-t border-line bg-page md:hidden', ui.page === 'chats' && ui.session ? 'flex' : 'flex')}>${PAGES.map(p => link(p, true))}</nav>
-    <${Dialog} key=${ui.dialog?.title || 'body'} />${ui.palette && html`<${Palette} />`}
+    <${Dialog} key=${ui.dialog?.title || 'body'} /><${Dialog} key=${ui.over ? 'over' : 'none'} at="over" />${ui.palette && html`<${Palette} />`}
     <${Toasts} />
   </div>`;
 }

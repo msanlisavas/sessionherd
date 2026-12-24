@@ -60,6 +60,10 @@ pub enum Job {
         id: u64,
         to: Option<usize>,
     },
+    /// The language that somebody speaks to the page, chosen when they first use the microphone.
+    Voice {
+        lang: String,
+    },
     /// Notes belong to the project that the folder is in.
     AddNote {
         folder: String,
@@ -260,6 +264,18 @@ impl Job {
             Job::PlaceTask { tab, id, to } => {
                 tasks::place(&tab, id, to)?;
                 Ok(if to.is_some() { "Moved" } else { "Taken off the queue" }.into())
+            }
+            Job::Voice { lang } => {
+                let fits = (2..=20).contains(&lang.len())
+                    && lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                if !fits {
+                    return Err(format!("{lang} is not a language"));
+                }
+                accounts::change(|config| {
+                    config["voice"] = lang.into();
+                    Ok(())
+                })?;
+                Ok("Saved".into())
             }
             Job::AddNote { folder, text } => notes::add(&folder, &text).map(|_| "Noted".into()),
             Job::EditNote { folder, id, text } => notes::edit(&folder, id, &text).map(|_| "Changed".into()),
