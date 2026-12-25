@@ -469,7 +469,7 @@ fn data(what: &str) -> Option<Value> {
             let of = |k: keys::Overview| {
                 let places: Vec<Value> =
                     k.projects.iter().map(|p| json!({"id": p, "name": keys::place_name(p)})).collect();
-                json!({"name": k.name, "places": places, "hidden": k.hidden, "error": k.error})
+                json!({"name": k.name, "places": places, "hidden": k.hidden, "ssh": k.ssh, "error": k.error})
             };
             json!({"keys": keys::overview().into_iter().map(of).collect::<Vec<_>>()})
         }
@@ -604,6 +604,7 @@ pub fn run(how: Start) -> i32 {
         let _ = io::stdout().flush();
         sys::silence();
     }
+    crate::sshkey::sweep();
     thread::spawn(move || server.watch());
     thread::spawn(|| loop {
         update::check();

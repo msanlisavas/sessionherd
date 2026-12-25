@@ -698,7 +698,7 @@ impl Pages {
                 self.go(View::KeyValue { name, account, text: String::new() });
             }
             View::KeyValue { name, account, text } => {
-                return self.run(Job::SaveKey { name, value: text, account })
+                return self.run(Job::SaveKey { name, value: text, passphrase: None, account })
             }
             _ => {}
         }
@@ -784,6 +784,7 @@ pub mod tests {
             name: name.into(),
             projects: words(projects),
             hidden: true,
+            ssh: false,
             error: None,
         };
         pages.set(Data::Keys(vec![key("FIRM_KEY", &["account:work"]), key("STRIPE_KEY", &["/w/shop"])]));

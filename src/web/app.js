@@ -1468,23 +1468,100 @@ function Accounts() {
       <p class="mt-4 text-sm text-dim">An account is used in its folders and everything below them. Existing conversations stay with the account they were made with, unless you move them.</p>`}<//>`;
 }
 
+/** What is in a file that was dropped on the keys: an SSH key, the lines of a .env file, or one key. */
+async function readKey(file) {
+  if (file.size > 64 * 1024) throw Error('is too large for a key');
+  const text = (await file.text()).replace(/^\uFEFF/, '').trim();
+  if (!text) throw Error('is empty');
+  if (text.includes('\0')) throw Error('is not a text file');
+  if (text.startsWith('PuTTY-User-Key-File')) throw Error('is a key of PuTTY. Open it in PuTTYgen, choose Conversions, Export OpenSSH key, and drop that file');
+  if (/^(ssh-|ecdsa-sha2-|sk-)\S+ AAAA|^---- BEGIN SSH2 PUBLIC/.test(text)) throw Error('is the public half of an SSH key. Drop the file without .pub');
+  const name = file.name.replace(/\.(pem|key|txt|env)$/i, '').replace(/^\.+/, '').replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (/^-----BEGIN .*PRIVATE KEY-----/m.test(text)) return { kind: 'ssh', text, name };
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+  const pairs = lines.filter(l => /^(export )?\w+\s*=/.test(l)).length;
+  if (pairs && (/\.env\b/i.test(file.name) || pairs === lines.length)) return { kind: 'env', text, name: /^(env|local|production|development)?$/.test(name) || /^\.env/i.test(file.name) ? '' : name, count: pairs };
+  if (lines.length === 1) return { kind: 'key', text, name };
+  throw Error('is no SSH key, no .env file and no single key');
+}
+
+/** Whether an SSH key needs its passphrase. The beginning says "openssh-key-v1", and "none" as its cipher. */
+const isLocked = text => text.includes('BEGIN OPENSSH') ? !text.split(/\r?\n/).filter(l => !l.startsWith('-----')).join('').startsWith('b3BlbnNzaC1rZXktdjEAAAAABG5vbm') : text.includes('ENCRYPTED');
+
+const KINDS = { ssh: 'SSH key', env: 'Lines of a .env file', key: 'One key' };
+
+/** Saves a key that is typed, pasted or dropped. Of several files, one after the other. */
+function KeyForm({ fixed, files, taken, act, end }) {
+  const [rest, setRest] = useState(files);
+  const [from, setFrom] = useState(null);
+  const [name, setName] = useState('');
+  const [value, setValue] = useState('');
+  const [pass, setPass] = useState('');
+  const [busyNow, setBusy] = useState(false);
+  const saved = useRef([]);
+  const picker = useRef();
+  const take = async list => {
+    for (const [n, file] of list.entries()) {
+      try {
+        const got = await readKey(file);
+        if (fixed && got.kind === 'env') throw Error('has several keys. Drop it on the page instead');
+        setFrom({ ...got, file: file.name, locked: got.kind === 'ssh' && isLocked(got.text) });
+        setName(got.name);
+        setPass('');
+        setRest(list.slice(n + 1));
+        return true;
+      } catch (e) { note(`${file.name} ${e.message}`, true); }
+    }
+    setRest([]);
+    return false;
+  };
+  useEffect(() => { if (files.length) take(files).then(ok => ok || end()); }, []);
+  const paste = e => {
+    const text = e.clipboardData.getData('text');
+    // A password field would drop the line breaks.
+    if (!text.includes('PRIVATE KEY-----')) return;
+    e.preventDefault();
+    take([new File([text], 'pasted.key')]).then(() => setName(name));
+  };
+  const env = from?.kind === 'env';
+  const go = async e => {
+    e.preventDefault();
+    const wanted = fixed || name.trim();
+    const what = from ? from.text : value;
+    if (busyNow || !wanted || !what.trim() || from?.locked && !pass) return;
+    if (!fixed && !env && [...taken, ...saved.current].includes(wanted)) return note(`There is a key ${wanted} already. Choose another name, or use Replace.`, true);
+    setBusy(true);
+    const ok = await act(env ? { do: 'import-keys', group: wanted.replace(/\/+$/, ''), text: what } : { do: 'save-key', name: wanted, value: what, passphrase: pass || null });
+    setBusy(false);
+    if (!ok) return;
+    if (!env) saved.current.push(wanted);
+    if (!rest.length || !await take(rest)) end();
+  };
+  const field = (label, input) => html`<label class="block space-y-1.5"><span class="text-sm font-medium">${label}</span>${input}</label>`;
+  return html`<form class="space-y-4 p-6" data-files="" onSubmit=${go}><span data-box="" onfiles=${e => take(fixed ? e.detail.slice(0, 1) : e.detail)} />
+    <h2 class="text-lg font-semibold">${fixed ? `A new value for ${fixed}` : 'Save a key'}</h2><p class="text-dim">It is encrypted on this computer and never shown again.</p>
+    ${!fixed && field(env ? 'Begin the names with' : 'Name', html`<input type="text" class="field" autocomplete="off" spellcheck=${false} placeholder=${env ? 'shop' : from?.kind === 'ssh' ? 'my-server' : 'STRIPE_KEY'} value=${name} onInput=${e => setName(e.target.value)} />`)}
+    ${from ? html`<div class="flex items-center gap-2.5 rounded-xl border border-line px-3 py-2"><${Icon} name="file" c="size-4 text-dim" /><span class="min-w-0 flex-1"><span class="block truncate font-medium">${from.file}</span><span class="block truncate text-xs text-dim">${KINDS[from.kind]}${env ? `: ${many(from.count, 'line')}` : ''}</span></span><button type="button" class="icon" aria-label="Take the file away" onClick=${() => setFrom(null)}><${Icon} name="x" /></button></div>`
+      : field('The key, password or passphrase', html`<input type="password" class="field" autocomplete="off" value=${value} onInput=${e => setValue(e.target.value)} onPaste=${paste} />`)}
+    ${from?.locked && field('Its passphrase', html`<input type="password" class="field" autocomplete="off" value=${pass} onInput=${e => setPass(e.target.value)} />`)}
+    ${!from && html`<button type="button" class="flex w-full items-center justify-center gap-2.5 rounded-xl border border-line px-3 py-2 text-sm text-dim hover:bg-soft" onClick=${() => picker.current.click()}><${Icon} name="clip" c="size-4" />Drop a file here or choose one: ${fixed ? 'an SSH key' : 'an SSH key or a .env file'}</button>`}
+    <input ref=${picker} type="file" class="hidden" tabindex="-1" aria-hidden="true" multiple=${!fixed} onChange=${e => { const list = [...e.target.files]; e.target.value = ''; take(list); }} />
+    ${rest.length > 0 && html`<p class="text-sm text-dim">Then ${many(rest.length, 'more file')}</p>`}
+    <div class="flex justify-end gap-2 pt-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button class="btn btn-main" disabled=${busyNow}>Save</button></div></form>`;
+}
+
 function Keys() {
   const [data, again] = useData('keys');
   const act = async job => { const ok = await run(job); if (ok) again(); return ok; };
-  const save = name => set({ dialog: { title: name ? `A new value for ${name}` : 'Save a key', about: 'It is encrypted on this computer and never shown again.', button: 'Save',
-    fields: [!name && { id: 'name', label: 'Name', hint: 'STRIPE_KEY' }, { id: 'value', label: 'The key, password or passphrase', secret: true }].filter(Boolean),
-    run: f => {
-      const wanted = name || f.name.trim();
-      if (!name && data.keys.some(k => k.name === wanted)) { note(`There is a key ${wanted} already. Use Replace instead.`, true); return false; }
-      return act({ do: 'save-key', name: wanted, value: f.value });
-    } } });
+  const save = (name, files = []) => set({ dialog: { body: ({ end }) => html`<${KeyForm} fixed=${name} files=${files} taken=${data.keys.map(k => k.name)} act=${act} end=${end} />` } });
   return html`<${Page} title="Keys" about="Claude uses these by name and never sees them" action=${html`<button type="button" class="btn btn-main" onClick=${() => save()}><${Icon} name="plus" /> Save a key</button>`}>
-    ${!data ? html`<${Reading} />` : html`
+    ${!data ? html`<${Reading} />` : html`<div class="min-h-[60vh]" data-files=""><span data-box="" onfiles=${e => save(null, e.detail)} />
+      <p class="mb-4 rounded-2xl border border-line p-4 text-center text-sm text-dim">Drop SSH keys, .env files or files with a key anywhere here</p>
       ${!data.keys.length && html`<p class="py-12 text-center text-dim">No keys saved yet. Save one here, or tell Claude what you want done: it asks for the key in a window of its own.</p>`}
-      <div class="space-y-3">${data.keys.map(k => html`<section class="card p-4"><div class="flex flex-wrap items-center gap-2"><div class="min-w-40 flex-1"><h2 class="font-mono text-sm font-medium">${k.name}</h2><p class=${cx('text-sm', k.error ? 'text-bad' : 'text-dim')}>${k.error || (!k.hidden ? 'A setting, shown in output' : k.places.length ? `Used by ${many(k.places.length, 'project')}` : 'Not used by any project yet')}</p></div>
+      <div class="space-y-3">${data.keys.map(k => html`<section class="card p-4"><div class="flex flex-wrap items-center gap-2"><div class="min-w-40 flex-1"><h2 class="font-mono text-sm font-medium">${k.name}</h2><p class=${cx('text-sm', k.error ? 'text-bad' : 'text-dim')}>${k.error || (k.ssh ? 'SSH key. ' : '') + (!k.hidden ? 'A setting, shown in output' : k.places.length ? `Used by ${many(k.places.length, 'project')}` : 'Not used by any project yet')}</p></div>
           <button type="button" class="btn btn-sm" onClick=${() => save(k.name)}>Replace</button><button type="button" class="btn btn-sm btn-bad" onClick=${() => sure(`Delete ${k.name}?`, 'It cannot be brought back.', 'Delete', () => act({ do: 'remove-key', name: k.name }))}>Delete</button></div>
         ${k.places.length > 0 && html`<div class="mt-3 flex flex-wrap gap-1.5">${k.places.map(p => html`<span class="flex items-center rounded-full bg-soft pl-3 text-sm">${p.name}<button type="button" class="icon size-7" aria-label=${`Do not allow ${k.name} in ${p.name}`} onClick=${() => act({ do: 'disallow', name: k.name, project: p.id })}><${Icon} name="x" c="size-3.5" /></button></span>`)}</div>`}</section>`)}</div>
-      <p class="mt-4 text-sm text-dim">Each project has to ask you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p>`}<//>`;
+      <p class="mt-4 text-sm text-dim">Each project has to ask you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p></div>`}<//>`;
 }
 
 const searches = new Map();

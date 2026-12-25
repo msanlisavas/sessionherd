@@ -11,6 +11,9 @@ pub struct Key {
     pub projects: Vec<String>,
     /// False for settings such as a port, which would only make the output unreadable.
     pub hide: bool,
+    /// Of an SSH key that has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
 }
 
 pub fn valid(name: &str) -> bool {
