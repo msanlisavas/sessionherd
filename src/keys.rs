@@ -47,6 +47,8 @@ pub const ASKPASS_VAR: &str = "SESSIONHERD_ASKPASS";
 pub const KEY_ONLY_VAR: &str = "SESSIONHERD_ASKPASS_KEY";
 /// Begins what is allowed to use a key when that is an account and not a project.
 pub const ACCOUNT: &str = "account:";
+/// Stands for every project, but for no account: that a key pays is a choice of its own.
+pub const EVERYWHERE: &str = "*";
 const LOG_LIMIT: u64 = 1_000_000;
 
 /// What the window shows and answers.
@@ -64,8 +66,11 @@ fn request_file(id: &str) -> PathBuf {
 
 /// The repository around the current folder, or the folder itself.
 fn project() -> String {
-    let here = env::current_dir().unwrap_or_default();
-    let here = fs::canonicalize(&here).unwrap_or(here);
+    project_of(&env::current_dir().unwrap_or_default())
+}
+
+fn project_of(folder: &Path) -> String {
+    let here = fs::canonicalize(folder).unwrap_or(folder.to_path_buf());
     let root = here.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&here);
     root.to_string_lossy().trim_start_matches(r"\\?\").to_string()
 }
@@ -75,7 +80,29 @@ fn same_folder(a: &str, b: &str) -> bool {
 }
 
 fn allowed(key: &Key, project: &str) -> bool {
-    key.projects.iter().any(|p| same_folder(p, project))
+    let everywhere = |p: &str| p == EVERYWHERE && !project.starts_with(ACCOUNT);
+    key.projects.iter().any(|p| everywhere(p) || same_folder(p, project))
+}
+
+/// Exactly these projects may use the key from now on. Accounts that pay with it stay.
+pub fn set_projects(name: &str, projects: &[String]) -> Result<(), String> {
+    let mut key = vault::get(name)?.ok_or_else(|| format!("there is no key {name}"))?;
+    let (mut new, old): (Vec<_>, Vec<_>) = key.projects.into_iter().partition(|p| p.starts_with(ACCOUNT));
+    for wanted in projects {
+        // A folder that is gone for now, such as one on another drive, keeps its permission.
+        let one = if wanted == EVERYWHERE || old.contains(wanted) {
+            wanted.clone()
+        } else if Path::new(wanted).is_absolute() && Path::new(wanted).is_dir() {
+            project_of(Path::new(wanted))
+        } else {
+            return Err(format!("there is no folder {}", paths::clean(wanted)));
+        };
+        if !new.iter().any(|p| same_folder(p, &one)) {
+            new.push(one);
+        }
+    }
+    key.projects = new;
+    vault::set(name, &key)
 }
 
 pub fn allow(name: &str, project: &str) -> Result<(), String> {
@@ -112,6 +139,9 @@ pub fn overview() -> Vec<Overview> {
 
 /// How the lists call a place that may use a key.
 pub fn place_name(place: &str) -> String {
+    if place == EVERYWHERE {
+        return "every project".into();
+    }
     match place.strip_prefix(ACCOUNT) {
         Some(account) => format!("account {}", paths::clean(account)),
         None => paths::clean(&paths::with_tilde(place)),
@@ -271,7 +301,7 @@ fn list() -> Result<i32, String> {
     for name in names {
         match vault::get(&name) {
             Ok(Some(key)) => {
-                let folders: Vec<_> = key.projects.iter().map(|p| paths::with_tilde(p)).collect();
+                let folders: Vec<_> = key.projects.iter().map(|p| place_name(p)).collect();
                 let shown = match key.hide {
                     true if sshkey::is_saved(&key.value) => "  (SSH key)",
                     true => "",

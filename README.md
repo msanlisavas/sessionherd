@@ -238,7 +238,7 @@ Claude can use your API keys, `.env` values, SSH keys and passphrases without ha
   Esc refuses.
 ```
 
-Your operating system encrypts it: DPAPI on Windows, the Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux. The command gets the key as an environment variable. If the command prints it, Claude sees `[key STRIPE_KEY]` instead. Another project that wants the same key has to ask you first.
+Your operating system encrypts it: DPAPI on Windows, the Keychain on macOS, the Secret Service (GNOME Keyring, KWallet) on Linux. The command gets the key as an environment variable. If the command prints it, Claude sees `[key STRIPE_KEY]` instead. Another project that wants the same key has to ask you first, unless you allowed it on the page Keys of `sherd ui`, where you choose the projects of each key, or all of them.
 
 | You want to | Command |
 |---|---|

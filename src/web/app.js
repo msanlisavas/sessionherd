@@ -1488,6 +1488,49 @@ async function readKey(file) {
 /** Whether an SSH key needs its passphrase. The beginning says "openssh-key-v1", and "none" as its cipher. */
 const isLocked = text => text.includes('BEGIN OPENSSH') ? !text.split(/\r?\n/).filter(l => !l.startsWith('-----')).join('').startsWith('b3BlbnNzaC1rZXktdjEAAAAABG5vbm') : text.includes('ENCRYPTED');
 
+const samePlace = (a, b) => { const plain = p => p.replaceAll('\\', '/').toLowerCase(); return plain(a) === plain(b); };
+
+/** Which projects may use a key: all, or those that are ticked. "chosen" is a list of folders, "*" stands for all. */
+function Who({ chosen, choose, known = [] }) {
+  const [all, setAll] = useState(null);
+  const [text, setText] = useState('');
+  useEffect(() => { read('repos').then(setAll, () => setAll([])); }, []);
+  const every = chosen.includes('*');
+  const last = useRef([]);
+  const option = (on, name, about, pick) => html`<label class="flex cursor-pointer gap-3 rounded-xl px-3 py-2 hover:bg-soft"><input type="radio" name="who" class="mt-1 size-4 accent-ink" checked=${on} onChange=${pick} /><span><span class="block text-sm font-medium">${name}</span><span class="block text-sm text-dim">${about}</span></span></label>`;
+  const has = path => chosen.some(p => samePlace(p, path));
+  const flip = path => choose(has(path) ? chosen.filter(p => !samePlace(p, path)) : [...chosen, path]);
+  const words = text.trim().toLowerCase().split(/\s+/);
+  const extra = known.filter(k => !(all || []).some(r => samePlace(r.path, k.id))).map(k => ({ path: k.id, name: k.name.split(/[\\/]/).pop(), place: k.name }));
+  // Those that were ticked when it opened come first and stay in their place.
+  const [first] = useState(chosen);
+  const before = r => first.some(p => samePlace(p, r.path)) ? 0 : 1;
+  const found = [...extra, ...(all || [])].filter(r => words.every(w => r.path.toLowerCase().includes(w))).sort((a, b) => before(a) - before(b)).slice(0, 80);
+  return html`<div class="space-y-2"><div class="-mx-3" role="radiogroup" aria-label="Who may use it">
+    ${option(every, 'Every project', 'Nobody asks you again', () => { last.current = chosen; choose(['*']); })}
+    ${option(!every, 'Only the projects I choose', 'Any other asks you once', () => choose(last.current))}</div>
+    ${!every && html`<input type="text" class="field" placeholder="Search a project" aria-label="Search a project" value=${text} onInput=${e => setText(e.target.value)} onKeyDown=${e => { if (e.key === 'Enter') e.preventDefault(); }} />
+      <ul class="h-40 overflow-y-auto">${all === null && html`<li class="p-3 text-dim">Reading...</li>`}${found.map(r => html`<li key=${r.path}><label class="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 py-1.5 hover:bg-soft"><input type="checkbox" class="size-4 accent-ink" checked=${has(r.path)} onChange=${() => flip(r.path)} /><span class="min-w-0"><span class="block truncate text-sm font-medium">${r.name}</span><span class="block truncate text-xs text-dim">${r.place}</span></span></label></li>`)}
+      ${all && !found.length && html`<li class="p-3 text-sm text-dim">No project has that in its name</li>`}</ul>`}</div>`;
+}
+
+/** Changes who may use some keys. */
+function KeyWho({ keys, title, act, end }) {
+  const places = keys.flatMap(k => k.places).filter((p, n, all) => !p.id.startsWith('account:') && all.findIndex(o => o.id === p.id) === n);
+  const [chosen, choose] = useState(places.map(p => p.id));
+  const [busyNow, setBusy] = useState(false);
+  const go = async e => {
+    e.preventDefault();
+    setBusy(true);
+    const ok = await act({ do: 'key-projects', names: keys.map(k => k.name), projects: chosen });
+    setBusy(false);
+    if (ok) end();
+  };
+  return html`<form class="space-y-4 p-6" onSubmit=${go}><h2 class="text-lg font-semibold">Who may use ${title}?</h2>
+    <${Who} chosen=${chosen} choose=${choose} known=${places.filter(p => p.id !== '*')} />
+    <div class="flex justify-end gap-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button class="btn btn-main" disabled=${busyNow}>Save</button></div></form>`;
+}
+
 const KINDS = { ssh: 'SSH key', env: 'Lines of a .env file', key: 'One key' };
 
 /** Saves a key that is typed, pasted or dropped. Of several files, one after the other. */
@@ -1497,6 +1540,7 @@ function KeyForm({ fixed, files, taken, act, end }) {
   const [name, setName] = useState('');
   const [value, setValue] = useState('');
   const [pass, setPass] = useState('');
+  const [who, setWho] = useState([]);
   const [busyNow, setBusy] = useState(false);
   const saved = useRef([]);
   const picker = useRef();
@@ -1531,7 +1575,7 @@ function KeyForm({ fixed, files, taken, act, end }) {
     if (busyNow || !wanted || !what.trim() || from?.locked && !pass) return;
     if (!fixed && !env && [...taken, ...saved.current].includes(wanted)) return note(`There is a key ${wanted} already. Choose another name, or use Replace.`, true);
     setBusy(true);
-    const ok = await act(env ? { do: 'import-keys', group: wanted.replace(/\/+$/, ''), text: what } : { do: 'save-key', name: wanted, value: what, passphrase: pass || null });
+    const ok = await act(env ? { do: 'import-keys', group: wanted.replace(/\/+$/, ''), text: what, projects: who } : { do: 'save-key', name: wanted, value: what, passphrase: pass || null, projects: fixed ? null : who });
     setBusy(false);
     if (!ok) return;
     if (!env) saved.current.push(wanted);
@@ -1546,6 +1590,7 @@ function KeyForm({ fixed, files, taken, act, end }) {
     ${from?.locked && field('Its passphrase', html`<input type="password" class="field" autocomplete="off" value=${pass} onInput=${e => setPass(e.target.value)} />`)}
     ${!from && html`<button type="button" class="flex w-full items-center justify-center gap-2.5 rounded-xl border border-line px-3 py-2 text-sm text-dim hover:bg-soft" onClick=${() => picker.current.click()}><${Icon} name="clip" c="size-4" />Drop a file here or choose one: ${fixed ? 'an SSH key' : 'an SSH key or a .env file'}</button>`}
     <input ref=${picker} type="file" class="hidden" tabindex="-1" aria-hidden="true" multiple=${!fixed} onChange=${e => { const list = [...e.target.files]; e.target.value = ''; take(list); }} />
+    ${!fixed && html`<div class="space-y-1.5"><p class="text-sm font-medium">Who may use it</p><${Who} chosen=${who} choose=${setWho} /></div>`}
     ${rest.length > 0 && html`<p class="text-sm text-dim">Then ${many(rest.length, 'more file')}</p>`}
     <div class="flex justify-end gap-2 pt-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button class="btn btn-main" disabled=${busyNow}>Save</button></div></form>`;
 }
@@ -1554,14 +1599,18 @@ function Keys() {
   const [data, again] = useData('keys');
   const act = async job => { const ok = await run(job); if (ok) again(); return ok; };
   const save = (name, files = []) => set({ dialog: { body: ({ end }) => html`<${KeyForm} fixed=${name} files=${files} taken=${data.keys.map(k => k.name)} act=${act} end=${end} />` } });
+  const who = (keys, title) => set({ dialog: { body: ({ end }) => html`<${KeyWho} keys=${keys} title=${title} act=${act} end=${end} />` } });
+  // The keys of one .env file belong together.
+  const teams = [...new Set((data?.keys || []).filter(k => k.name.includes('/')).map(k => k.name.slice(0, k.name.lastIndexOf('/') + 1)))].map(team => [team, data.keys.filter(k => !k.error && k.name.startsWith(team))]).filter(([, keys]) => keys.length > 1);
   return html`<${Page} title="Keys" about="Claude uses these by name and never sees them" action=${html`<button type="button" class="btn btn-main" onClick=${() => save()}><${Icon} name="plus" /> Save a key</button>`}>
     ${!data ? html`<${Reading} />` : html`<div class="min-h-[60vh]" data-files=""><span data-box="" onfiles=${e => save(null, e.detail)} />
       <p class="mb-4 rounded-2xl border border-line p-4 text-center text-sm text-dim">Drop SSH keys, .env files or files with a key anywhere here</p>
       ${!data.keys.length && html`<p class="py-12 text-center text-dim">No keys saved yet. Save one here, or tell Claude what you want done: it asks for the key in a window of its own.</p>`}
-      <div class="space-y-3">${data.keys.map(k => html`<section class="card p-4"><div class="flex flex-wrap items-center gap-2"><div class="min-w-40 flex-1"><h2 class="font-mono text-sm font-medium">${k.name}</h2><p class=${cx('text-sm', k.error ? 'text-bad' : 'text-dim')}>${k.error || (k.ssh ? 'SSH key. ' : '') + (!k.hidden ? 'A setting, shown in output' : k.places.length ? `Used by ${many(k.places.length, 'project')}` : 'Not used by any project yet')}</p></div>
-          <button type="button" class="btn btn-sm" onClick=${() => save(k.name)}>Replace</button><button type="button" class="btn btn-sm btn-bad" onClick=${() => sure(`Delete ${k.name}?`, 'It cannot be brought back.', 'Delete', () => act({ do: 'remove-key', name: k.name }))}>Delete</button></div>
-        ${k.places.length > 0 && html`<div class="mt-3 flex flex-wrap gap-1.5">${k.places.map(p => html`<span class="flex items-center rounded-full bg-soft pl-3 text-sm">${p.name}<button type="button" class="icon size-7" aria-label=${`Do not allow ${k.name} in ${p.name}`} onClick=${() => act({ do: 'disallow', name: k.name, project: p.id })}><${Icon} name="x" c="size-3.5" /></button></span>`)}</div>`}</section>`)}</div>
-      <p class="mt-4 text-sm text-dim">Each project has to ask you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p></div>`}<//>`;
+      ${teams.length > 0 && html`<div class="mb-4 flex flex-wrap gap-2">${teams.map(([team, keys]) => html`<button type="button" class="btn btn-sm" onClick=${() => who(keys, `the ${keys.length} keys of ${team}`)}><${Icon} name="users" c="size-4" /> Who may use ${team}</button>`)}</div>`}
+      <div class="space-y-3">${data.keys.map(k => html`<section class="card p-4"><div class="flex flex-wrap items-center gap-2"><div class="min-w-40 flex-1"><h2 class="font-mono text-sm font-medium">${k.name}</h2><p class=${cx('text-sm', k.error ? 'text-bad' : 'text-dim')}>${k.error || (k.ssh ? 'SSH key. ' : '') + (!k.hidden ? 'A setting, shown in output' : k.places.some(p => p.id === '*') ? 'Every project may use it' : k.places.length ? 'These may use it' : 'Each project asks you first')}</p></div>
+          ${!k.error && html`<button type="button" class="btn btn-sm" onClick=${() => who([k], k.name)}>Who may use it</button>`}<button type="button" class="btn btn-sm" onClick=${() => save(k.name)}>Replace</button><button type="button" class="btn btn-sm btn-bad" onClick=${() => sure(`Delete ${k.name}?`, 'It cannot be brought back.', 'Delete', () => act({ do: 'remove-key', name: k.name }))}>Delete</button></div>
+        ${k.places.some(p => p.id !== '*') && html`<div class="mt-3 flex flex-wrap gap-1.5">${k.places.filter(p => p.id !== '*').map(p => html`<span class="flex items-center rounded-full bg-soft pl-3 text-sm">${p.name}<button type="button" class="icon size-7" aria-label=${`Do not allow ${k.name} in ${p.name}`} onClick=${() => act({ do: 'disallow', name: k.name, project: p.id })}><${Icon} name="x" c="size-3.5" /></button></span>`)}</div>`}</section>`)}</div>
+      <p class="mt-4 text-sm text-dim">A project that you have not chosen asks you once before it can use a key. This protects from accidents, not from a session that sets out to steal one.</p></div>`}<//>`;
 }
 
 const searches = new Map();
