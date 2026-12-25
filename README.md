@@ -2,7 +2,7 @@
 
 **A session manager for Claude Code.** Run many sessions at once without visiting every tab: bring them all back after a reboot, see which ones need you, change the model everywhere at once, and let a deputy answer while you are away.
 
-Use it in the terminal or as a page in your browser. One small program, `sherd`: a download of less than 1 MB, no background service, no telemetry, no account. Windows, Linux and macOS.
+Use it in the terminal or as a page in your browser. One small program, `sherd`: a download of less than 1 MB, no background service unless you share it, no telemetry, no account. Windows, Linux and macOS.
 
 [![CI](https://github.com/msanlisavas/sessionherd/actions/workflows/ci.yml/badge.svg)](https://github.com/msanlisavas/sessionherd/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/msanlisavas/sessionherd)](https://github.com/msanlisavas/sessionherd/releases/latest)
@@ -305,7 +305,34 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 - Live status comes partly from files Claude Code does not document. If they change, status gets less precise and `sherd doctor` says so.
 - Sessions in IDEs, `claude -p` and background sessions are not managed.
 - Claude Code deletes conversations 30 days after they were last used, unless you change that. `sherd` warns you three days before, and `sherd keep 365` sets `cleanupPeriodDays` in your Claude Code settings.
-- `sherd ui` works on the computer where the sessions run. It cannot be opened from another one.
+- `sherd ui` works on the computer where the sessions run. For another computer in your network there is [sherd share](#from-another-computer).
+
+## From another computer
+
+The page can also be opened on another computer in the same network. Install sherd on both, in the same version.
+
+On the computer with the sessions:
+
+```
+sherd share
+```
+
+It shows an address and a key. On the other one:
+
+```
+sherd connect 192.168.1.10
+```
+
+It asks for the key and opens the page. Commands, files and terminals are those of the first computer.
+
+- **Without the key nothing opens.** sherd makes it from 160 random bits. It is never sent: both sides prove that they have it, and everything between them is encrypted (Noise protocol, NNpsk0)
+- **Only from the same network.** Computers outside your own private network are refused before they can try a key. On Windows, sherd asks once for a firewall rule that allows the local network only
+- `sherd share new-key` makes the old key useless and closes every connection. `sherd share off` ends sharing, and so does a restart of the computer
+- `sherd share` also shows the last connections and refused keys
+- `sherd connect --remember` saves the key on the other computer, encrypted by its system. Without it, it asks each time
+
+> [!WARNING]
+> Whoever has the key can do everything on this computer that Claude Code and you can. Give it to nobody, and do not forward the port in your router. To remove the firewall rule, run as administrator: `netsh advfirewall firewall delete rule name="sherd share"`
 
 ## Settings
 
@@ -314,6 +341,7 @@ The reasons behind this are in [CONTRIBUTING.md](CONTRIBUTING.md#why-it-works-th
 | `SESSIONHERD_HOME` | Where records are kept. Default `~/.sessionherd` |
 | `SESSIONHERD_TERMINAL` | `wt`, `console`, `iterm`, `terminal`, `tmux`, `gnome` or `none` |
 | `SESSIONHERD_CLAUDE` | Path of the claude program |
+| `SESSIONHERD_SHARE_PORT` | Port of `sherd share`. Default 47437 |
 | `SESSIONHERD_QUIET_SECS` | How long to wait for a quiet keyboard. Default 120 |
 
 `~/.sessionherd/config.json` turns things off: `{"notify": false, "offer_restore": false}` stops notifications and the question about interrupted sessions when you start `claude`. `"warn_same_files": false` stops the warning about files that two sessions change. `"check_updates": false` stops the daily look for a new version.

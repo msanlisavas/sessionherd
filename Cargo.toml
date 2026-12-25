@@ -2,7 +2,7 @@
 name = "sessionherd"
 version = "0.5.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 description = "Session manager for Claude Code: restore every session after a reboot, see which ones need you, answer them from one page, switch models in bulk, and let a deputy answer while you are away."
 license = "MIT"
 repository = "https://github.com/msanlisavas/sessionherd"
@@ -19,10 +19,12 @@ path = "src/main.rs"
 crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Cryptography",
   "Win32_System_Console",

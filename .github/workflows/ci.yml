@@ -29,4 +29,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.85 --profile minimal && cargo +1.85 check --locked
+      - run: rustup toolchain install 1.87 --profile minimal && cargo +1.87 check --locked

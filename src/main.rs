@@ -27,6 +27,7 @@ mod pages;
 mod paths;
 mod record;
 mod redact;
+mod remote;
 mod repos;
 mod sshkey;
 mod statusline;
@@ -82,6 +83,12 @@ Usage: sherd [command]
       limit <what>               at a usage limit: leave, continue (after the reset), or switch <account> <account>
       move <account> [names]     go on with another account
   key                          Keys that commands use and Claude does not see: sherd key help
+
+  share                        Let another computer in your network open this page, with a key
+      off                        end that
+      new-key                    make the old key useless
+  connect <address>            Open the page of a computer that is shared. Asks for its key
+      --remember                 save the key here (--forget: ask again)
 
   install [--at-login]         Set up hooks, the claude shell function, /sherd and the status line
       --statusline               also replace a status line of your own (uninstall brings it back)
@@ -220,6 +227,8 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
                 _ => web::open(),
             })
         }
+        "share" => remote::share(args),
+        "connect" => remote::connect(args),
         "update" => Ok(update::run(Args::parse(args, &["--check"])?.has("--check"))),
         "usage" => Ok(usage::run(if Args::parse(args, &["--week"])?.has("--week") { 7 * 24 } else { 5 })),
         "keep" => {

@@ -902,6 +902,14 @@ fn key(wait: Option<Duration>) -> Input {
     }
 }
 
+/// Something secret that a person types in this terminal.
+pub fn ask_hidden(question: &str) -> Option<String> {
+    say(question);
+    let value = with_keys(read_hidden);
+    say("\n\n");
+    value.filter(|v| !v.trim().is_empty())
+}
+
 fn read_hidden() -> Option<String> {
     let mut value = String::new();
     let mut ahead = None;

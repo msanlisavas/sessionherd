@@ -1212,6 +1212,111 @@ impl Drop for Page {
     }
 }
 
+/// Ends the shared page also when a test fails.
+struct Shared<'a>(&'a World);
+
+impl Drop for Shared<'_> {
+    fn drop(&mut self) {
+        self.0.sherd(&["share", "off"]);
+    }
+}
+
+fn share(w: &World, args: &[&str]) -> (String, String) {
+    let out = w.command("cli", args).env("SESSIONHERD_SHARE_PORT", "0").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let is_key = |l: &&str| l.len() == 39 && l.matches('-').count() == 7;
+    let key = text.lines().map(str::trim).find(is_key).unwrap_or_else(|| panic!("{text}")).to_string();
+    let state = fs::read_to_string(w.root.join("state").join("share.json")).unwrap();
+    let port = serde_json::from_str::<Value>(&state).unwrap()["port"].to_string();
+    (key, format!("127.0.0.1:{port}"))
+}
+
+fn connect(w: &World, address: &str, key: &str) -> Child {
+    let mut command = w.command("far", &["connect", address]);
+    command.env("SESSIONHERD_NO_BROWSER", "1").env("SESSIONHERD_UI_SECS", "2");
+    let mut child =
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
+    child
+}
+
+fn far_page(mut server: Child) -> Page {
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let url = lines.find_map(|l| Some(l.ok()?.trim().strip_prefix("http://127.0.0.1:")?.to_string()));
+    let url = url.expect("an address");
+    let (port, code) = url.split_once("/#").unwrap();
+    std::thread::spawn(move || lines.for_each(drop));
+    Page { server, port: port.parse().unwrap(), token: String::new(), code: code.into() }
+}
+
+#[test]
+fn another_computer_gets_in_with_the_key_only() {
+    let w = World::new("share");
+    let _off = Shared(&w);
+    let (key, address) = share(&w, &["share"]);
+    assert_eq!(share(&w, &["share"]), (key.clone(), address.clone()), "the same one goes on");
+
+    let other = key
+        .chars()
+        .map(|c| {
+            if c == '7' {
+                '8'
+            } else if c == '-' {
+                c
+            } else {
+                '7'
+            }
+        })
+        .collect::<String>();
+    let out = connect(&w, &address, &other).wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty() && text.contains("key is wrong"), "{text}");
+
+    // Neither a browser nor somebody who knows how the page works gets an answer without the tunnel.
+    for hello in ["GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "\0\u{4}pass", "\0\0"] {
+        let mut s = TcpStream::connect(&address).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(9))).unwrap();
+        s.write_all(hello.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        let _ = s.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{hello:?}");
+    }
+
+    let mut page = far_page(connect(&w, &address, &key.to_lowercase()));
+    assert_eq!(page.raw("GET /data?keys", &page.headers(), "").0, 403, "before the code");
+    page.enter();
+    assert_eq!(page.raw("POST /enter", &page.headers(), &page.code).0, 403, "the code works once");
+    let first = page.connect("GET /events", &page.headers(), "");
+    let line = BufReader::new(first).lines().map(|l| l.unwrap()).find(|l| l.starts_with('{')).unwrap();
+    let state: Value = serde_json::from_str(&line).unwrap();
+    assert!(state["host"].is_string() && state["sessions"].is_array(), "{state}");
+    // More than one piece in both directions.
+    let long = "x".repeat(200_000);
+    let kept = page.ask("POST /file?name=long.txt&id=1", json!(long));
+    assert_eq!(fs::metadata(kept["path"].as_str().unwrap()).unwrap().len(), 200_002);
+    let script = page.raw("GET /app.js", &page.headers(), "").1;
+    assert!(
+        script.len() > 100_000 && script.ends_with(include_str!("../src/web/app.js")),
+        "{}",
+        script.len()
+    );
+    assert!(page.ask("POST /do", json!({"do": "update"}))["error"].is_string());
+    // Another website in the browser over there.
+    let evil = format!("{}Origin: http://localhost:3000\r\n", page.headers());
+    assert_eq!(page.raw("POST /do", &evil, "{}").0, 403);
+
+    // A new key ends what the old one opened.
+    let (new, address) = share(&w, &["share", "new-key"]);
+    assert_ne!(new, key);
+    assert!(!connect(&w, &address, &key).wait().unwrap().success(), "the old key");
+    drop(far_page(connect(&w, &address, &new)));
+    let (_, text) = w.sherd(&["share", "off"]);
+    assert!(text.contains("No longer shared"), "{text}");
+    assert!(TcpStream::connect(&address).is_err());
+    let log = fs::read_to_string(w.root.join("state").join("share.log")).unwrap();
+    assert!(log.contains("wrong key") && log.contains("opened the page") && !log.contains(&key), "{log}");
+}
+
 #[test]
 fn the_page_takes_files() {
     let mut w = World::new("page-files");

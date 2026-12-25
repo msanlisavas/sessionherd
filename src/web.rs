@@ -52,10 +52,14 @@ struct Shared {
     alone: Option<Instant>,
     /// Works once: it is in the address the browser is started with, where others may see it.
     code: Option<String>,
+    /// Until when, on a page for other computers, which does not end by itself.
+    code_ends: Option<Instant>,
 }
 
-struct Server {
+pub struct Server {
     port: u16,
+    /// The name of this computer, if the page is for others in the network.
+    host: Option<String>,
     /// Every request but the first has to have it.
     token: String,
     shared: Mutex<Shared>,
@@ -144,6 +148,12 @@ impl Server {
 
     fn is_ours(&self, r: &Request) -> bool {
         // Another name for this computer is a trick of a website to get in here.
+        if self.host.is_some() {
+            // It came through a tunnel, whose other end has a port of its own.
+            let local = r.host.strip_prefix("127.0.0.1:").or(r.host.strip_prefix("localhost:"));
+            return local.is_some_and(|port| port.parse::<u16>().is_ok())
+                && r.origin.as_ref().is_none_or(|o| *o == format!("http://{}", r.host));
+        }
         let known = [format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
         known.contains(&r.host) && r.origin.as_ref().is_none_or(|o| *o == format!("http://{}", r.host))
     }
@@ -167,7 +177,8 @@ impl Server {
             ("POST", "/enter") => {
                 let given = String::from_utf8_lossy(&r.body).into_owned();
                 let mut shared = self.shared();
-                if shared.code.as_ref().is_some_and(|c| equal(c, &given)) {
+                let late = shared.code_ends.is_some_and(|end| Instant::now() > end);
+                if !late && shared.code.as_ref().is_some_and(|c| equal(c, &given)) {
                     shared.code = None;
                     shared.alone = Some(Instant::now());
                     drop(shared);
@@ -207,6 +218,9 @@ impl Server {
             ("POST", "/do") => {
                 let mut updated = false;
                 let result = match serde_json::from_slice::<Job>(&r.body) {
+                    Ok(Job::Update) if self.host.is_some() => {
+                        Err("update sherd on the computer itself, with sherd update".into())
+                    }
                     Ok(Job::Update) => {
                         let _one = self.working.lock().unwrap_or_else(PoisonError::into_inner);
                         let result = Job::Update.run();
@@ -276,7 +290,9 @@ impl Server {
             drop(self.changed.wait_while(shared, |s| s.pages == 0).unwrap_or_else(PoisonError::into_inner));
             app.load();
             type_for_older(&mut tried);
-            let text = state(&app, &mut glances).to_string();
+            let mut now = state(&app, &mut glances);
+            now["host"] = json!(self.host);
+            let text = now.to_string();
             let mut shared = self.shared();
             if shared.text != text {
                 shared.text = text;
@@ -286,6 +302,19 @@ impl Server {
             drop(shared);
             sleep(Duration::from_millis(1000));
         }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Another code that opens the page once.
+    pub fn new_code(&self) -> io::Result<String> {
+        let code = secret()?;
+        let mut shared = self.shared();
+        shared.code = Some(code.clone());
+        shared.code_ends = Some(Instant::now() + Duration::from_secs(300));
+        Ok(code)
     }
 
     /// Nobody has had the page open for a while. A reload takes a moment, and so does a browser that starts.
@@ -500,7 +529,7 @@ fn data(what: &str) -> Option<Value> {
     })
 }
 
-fn open_browser(url: &str) -> bool {
+pub fn open_browser(url: &str) -> bool {
     // Tests have nobody to look at it. Not in released programs.
     if cfg!(debug_assertions) && env::var_os("SESSIONHERD_NO_BROWSER").is_some() {
         return true;
@@ -553,57 +582,22 @@ pub enum Start {
     },
 }
 
-/// Returns when the page was closed.
-pub fn run(how: Start) -> i32 {
-    let open = matches!(how, Start::Background { .. });
-    // The page can do what only a person may do, such as deleting keys.
-    let person = env::var_os("CLAUDECODE").is_none() || cfg!(debug_assertions);
-    let address = !matches!(how, Start::Background { address: false });
-    if address && !person {
-        eprintln!("sherd: only a person can use --no-open, in a terminal of their own");
-        return 2;
-    }
-    let start = || -> io::Result<(TcpListener, Server, String)> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = listener.local_addr()?.port();
-        let code = secret()?;
-        let url = format!("http://127.0.0.1:{port}/#{code}");
-        let shared = Shared { code: Some(code), alone: Some(Instant::now()), ..Default::default() };
-        let server = Server {
-            port,
-            token: secret()?,
-            shared: Mutex::new(shared),
-            changed: Condvar::new(),
-            working: Mutex::new(()),
-        };
-        Ok((listener, server, url))
-    };
-    let (listener, server, url) = match start() {
-        Ok(all) => all,
-        Err(e) => {
-            // Also read by the one who started it in the background.
-            println!("sherd: {e}");
-            return 1;
-        }
+fn prepare(host: Option<String>, code: Option<String>) -> io::Result<(TcpListener, &'static Server)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let shared = Shared { code, alone: Some(Instant::now()), ..Default::default() };
+    let server = Server {
+        port: listener.local_addr()?.port(),
+        host,
+        token: secret()?,
+        shared: Mutex::new(shared),
+        changed: Condvar::new(),
+        working: Mutex::new(()),
     };
     // It lives as long as the threads, which end with the program or stay without anyone to serve.
-    let server: &'static Server = Box::leak(Box::new(server));
-    if open && !open_browser(&url) {
-        println!("sherd: no browser could be started. Open the address below yourself.");
-    } else if open {
-        println!("sherd is open in your browser. You can close this terminal. sherd ends with the page.");
-    }
-    if address {
-        println!("If no page opens, use this address. It works once:\n\n  {url}\n");
-    }
-    if terminal::detect() == terminal::Terminal::None {
-        println!("Sessions cannot be opened from the page here: no terminal that sherd knows was found.");
-    }
-    if open {
-        println!("{READY}");
-        let _ = io::stdout().flush();
-        sys::silence();
-    }
+    Ok((listener, Box::leak(Box::new(server))))
+}
+
+fn work(listener: TcpListener, server: &'static Server) {
     crate::sshkey::sweep();
     thread::spawn(move || server.watch());
     thread::spawn(|| loop {
@@ -624,6 +618,58 @@ pub fn run(how: Start) -> i32 {
             });
         }
     });
+}
+
+/// The page for other computers. It too listens on this one only: `remote` lets the others through to it.
+pub fn shared() -> io::Result<&'static Server> {
+    let name = ["COMPUTERNAME", "HOSTNAME"].iter().find_map(|v| env::var(v).ok());
+    let name = name.or_else(|| fs::read_to_string("/etc/hostname").ok()).unwrap_or_default();
+    let name = Some(paths::short(&name, 40)).filter(|n| !n.is_empty()).unwrap_or("another computer".into());
+    let (listener, server) = prepare(Some(name), None)?;
+    work(listener, server);
+    Ok(server)
+}
+
+/// Returns when the page was closed.
+pub fn run(how: Start) -> i32 {
+    let open = matches!(how, Start::Background { .. });
+    // The page can do what only a person may do, such as deleting keys.
+    let person = env::var_os("CLAUDECODE").is_none() || cfg!(debug_assertions);
+    let address = !matches!(how, Start::Background { address: false });
+    if address && !person {
+        eprintln!("sherd: only a person can use --no-open, in a terminal of their own");
+        return 2;
+    }
+    let start = || -> io::Result<_> {
+        let code = secret()?;
+        let (listener, server) = prepare(None, Some(code.clone()))?;
+        Ok((listener, server, format!("http://127.0.0.1:{}/#{code}", server.port)))
+    };
+    let (listener, server, url) = match start() {
+        Ok(all) => all,
+        Err(e) => {
+            // Also read by the one who started it in the background.
+            println!("sherd: {e}");
+            return 1;
+        }
+    };
+    if open && !open_browser(&url) {
+        println!("sherd: no browser could be started. Open the address below yourself.");
+    } else if open {
+        println!("sherd is open in your browser. You can close this terminal. sherd ends with the page.");
+    }
+    if address {
+        println!("If no page opens, use this address. It works once:\n\n  {url}\n");
+    }
+    if terminal::detect() == terminal::Terminal::None {
+        println!("Sessions cannot be opened from the page here: no terminal that sherd knows was found.");
+    }
+    if open {
+        println!("{READY}");
+        let _ = io::stdout().flush();
+        sys::silence();
+    }
+    work(listener, server);
     while !server.done() {
         sleep(Duration::from_millis(500));
     }
@@ -639,6 +685,7 @@ mod tests {
     fn only_its_own_page_gets_in() {
         let server = Server {
             port: 4000,
+            host: None,
             token: "t".into(),
             shared: Default::default(),
             changed: Condvar::new(),
