@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.6.1 - 2026-12-25
+
+- `sherd connect` gives the terminal back. It can be closed, and the connection goes on until the page is closed
+
 ## 0.6.0 - 2026-12-25
 
 - The page of one computer can be opened on another one in the same network: `sherd share` here, `sherd connect <address>` there. It asks for a key, everything is encrypted, and other networks are refused

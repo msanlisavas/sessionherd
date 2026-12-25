@@ -1233,7 +1233,7 @@ fn share(w: &World, args: &[&str]) -> (String, String) {
 
 fn connect(w: &World, address: &str, key: &str) -> Child {
     let mut command = w.command("far", &["connect", address]);
-    command.env("SESSIONHERD_NO_BROWSER", "1").env("SESSIONHERD_UI_SECS", "2");
+    command.env("SESSIONHERD_NO_BROWSER", "1").env("SESSIONHERD_UI_SECS", "3");
     let mut child =
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     writeln!(child.stdin.take().unwrap(), "{key}").unwrap();
@@ -1283,6 +1283,8 @@ fn another_computer_gets_in_with_the_key_only() {
     }
 
     let mut page = far_page(connect(&w, &address, &key.to_lowercase()));
+    // It goes on without the terminal, and ends when nobody has the page open.
+    until("connect gives the terminal back", || page.server.try_wait().unwrap().is_some());
     assert_eq!(page.raw("GET /data?keys", &page.headers(), "").0, 403, "before the code");
     page.enter();
     assert_eq!(page.raw("POST /enter", &page.headers(), &page.code).0, 403, "the code works once");
@@ -1309,10 +1311,17 @@ fn another_computer_gets_in_with_the_key_only() {
     let (new, address) = share(&w, &["share", "new-key"]);
     assert_ne!(new, key);
     assert!(!connect(&w, &address, &key).wait().unwrap().success(), "the old key");
-    drop(far_page(connect(&w, &address, &new)));
+    let mut last = far_page(connect(&w, &address, &new));
+    last.enter();
     let (_, text) = w.sherd(&["share", "off"]);
     assert!(text.contains("No longer shared"), "{text}");
     assert!(TcpStream::connect(&address).is_err());
+    // Looking counts as using it, so not too often.
+    let gone = (0..4).any(|_| {
+        sleep(Duration::from_secs(5));
+        TcpStream::connect(("127.0.0.1", last.port)).is_err()
+    });
+    assert!(gone, "the near end goes on without a page");
     let log = fs::read_to_string(w.root.join("state").join("share.log")).unwrap();
     assert!(log.contains("wrong key") && log.contains("opened the page") && !log.contains(&key), "{log}");
 }

@@ -546,6 +546,11 @@ fn ask_key(address: &str) -> Result<String, String> {
 
 pub fn connect(args: &[String]) -> Result<i32, String> {
     only_a_person()?;
+    if let [flag, address] = args {
+        if flag == "--background" {
+            return stay(address);
+        }
+    }
     let (flags, words): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| a.starts_with("--"));
     let has = |flag: &str| flags.iter().any(|f| *f == flag);
     let [text] = words[..] else {
@@ -583,17 +588,44 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         println!("The key is saved, encrypted by the system.");
     }
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let port = start_near(address, &typed)?;
     let url = format!("http://127.0.0.1:{port}/#{code}");
     if web::open_browser(&url) {
-        println!(
-            "The sessions of {} are open in your browser. Leave this terminal open.",
-            paths::clean(text)
-        );
+        println!("The sessions of {} are open in your browser.", paths::clean(text));
+        println!("You can close this terminal. The connection ends with the page.");
     }
     println!("If no page opens, use this address. It works once:\n\n  {url}\n");
+    Ok(0)
+}
+
+/// Starts the near end of the tunnel, which goes on without this terminal. Returns its port.
+fn start_near(address: SocketAddr, key: &str) -> Result<u16, String> {
+    let fail = |e: io::Error| format!("the connection could not be kept: {e}");
+    let mut command = Command::new(env::current_exe().map_err(fail)?);
+    command.args(["connect", "--background", &address.to_string()]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut near = sys::spawn_apart(&mut command).map_err(fail)?;
+    // Not as an argument, which other programs can read.
+    if let Some(mut pipe) = near.stdin.take() {
+        writeln!(pipe, "{}", key.trim()).map_err(fail)?;
+    }
+    let mut said = String::new();
+    if let Some(out) = near.stdout.take() {
+        BufReader::new(out).read_line(&mut said).map_err(fail)?;
+    }
+    said.trim().parse().map_err(|_| "the connection could not be kept".into())
+}
+
+/// The near end itself. Ends when the page was closed.
+fn stay(address: &str) -> Result<i32, String> {
+    let address: SocketAddr = address.parse().map_err(|_| "no address")?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    let key = secret(&line).ok_or("no key")?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+    println!("{}", listener.local_addr().map_err(|e| e.to_string())?.port());
     let _ = io::stdout().flush();
+    sys::silence();
 
     // How many connections there are, and since when there are none.
     let open = Arc::new(Mutex::new((0usize, Instant::now() + Duration::from_secs(300))));
@@ -620,7 +652,6 @@ pub fn connect(args: &[String]) -> Result<i32, String> {
         sleep(Duration::from_millis(500));
         let (count, since) = *open.lock().unwrap_or_else(PoisonError::into_inner);
         if count == 0 && Instant::now().saturating_duration_since(since) > patience {
-            println!("The page was closed.");
             return Ok(0);
         }
     }
