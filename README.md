@@ -29,7 +29,18 @@ Use it in the terminal or as a page in your browser. One small program, `sherd`:
 - **Do something else meanwhile**: the browser tab names the sessions that need you or are done, and blinks
 - **`Ctrl+K`** goes to any session and does most of this from the keyboard
 
-![Cards for five sessions. One asks whether it may run a command and has buttons to allow or deny it, one asks a question with two answers to choose from, the others can be replied to. Below each are its permission mode, model and effort.](docs/ui.png)
+<a href="https://github.com/msanlisavas/sessionherd/blob/main/docs/demo.mp4">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
+    <img src="docs/ui.png" alt="Cards for five sessions. One asks whether it may run a command and has buttons to allow or deny it, one asks a question with two answers to choose from, the others can be replied to. Below each are its permission mode, model and effort.">
+  </picture>
+</a>
+
+**[Watch the demo](docs/demo.mp4)** (one minute, no sound, with sample sessions): the power goes out, one click brings five sessions back, and they are answered, given more to do and changed to another model from the page.
+
+| Chat with a session | Queue up what comes next | Change many at once |
+|---|---|---|
+| [![A conversation: Claude has changed three prices, shows them in a table and asks whether to deploy](docs/ui-chat.png)](docs/ui-chat.png) | [![A session at work with three tasks in its queue, and a message that Claude gets after the step it is on](docs/ui-queue.png)](docs/ui-queue.png) | [![Five selected sessions, with a bar to message them or change their mode, model and effort](docs/ui-many.png)](docs/ui-many.png) |
 
 There is no app to install. The page is part of the same small program, needs no internet connection, and goes on when you close the terminal it was started from. It ends when you close the page. Your sessions stay in their terminal tabs.
 
