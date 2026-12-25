@@ -1352,7 +1352,7 @@ const updateNow = () => set({ dialog: { title: `Update to sherd ${state.update}?
   } } });
 
 /** The version, and a newer one if there is. */
-const Version = ({ c }) => html`<div class=${cx('text-xs text-dim', c)}>${state.update && html`<div class="mb-2 space-y-2 rounded-2xl border border-line bg-page p-3 text-sm text-ink"><p>sherd ${state.update} is available</p>
+const Version = ({ c }) => html`<div class=${cx('text-xs text-dim', c)}>${state.host && html`<p class="mb-2 truncate px-3 text-sm font-medium text-busy" title="These sessions run on another computer">On ${state.host}</p>`}${state.update && !state.host && html`<div class="mb-2 space-y-2 rounded-2xl border border-line bg-page p-3 text-sm text-ink"><p>sherd ${state.update} is available</p>
   <div class="flex items-center gap-3"><button type="button" class="btn btn-main btn-sm" onClick=${updateNow}>Update</button><a class="text-xs text-dim underline underline-offset-2 hover:text-ink" href=${NEWS + state.update} target="_blank" rel="noopener noreferrer">What is new</a></div></div>`}
   <a class="px-3 hover:text-ink" href=${NEWS + state.version} target="_blank" rel="noopener noreferrer">Version ${state.version}</a></div>`;
 

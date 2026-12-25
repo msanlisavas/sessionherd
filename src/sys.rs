@@ -219,6 +219,49 @@ mod imp {
         }
     }
 
+    /// The IPv4 addresses of this computer, with the length of their network part.
+    pub fn networks() -> Vec<(std::net::Ipv4Addr, u8)> {
+        use windows_sys::Win32::{
+            NetworkManagement::IpHelper::{
+                GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+                GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+            },
+            Networking::WinSock::{AF_INET, SOCKADDR_IN},
+        };
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut out = Vec::new();
+        let mut size = 32 * 1024u32;
+        // It says how much room it needs, which can grow in between.
+        for _ in 0..4 {
+            // Of u64, for the alignment.
+            let mut room = vec![0u64; size as usize / 8 + 1];
+            let first = room.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+            let result =
+                unsafe { GetAdaptersAddresses(AF_INET.into(), flags, std::ptr::null(), first, &mut size) };
+            if result == windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if result != 0 {
+                break;
+            }
+            let mut adapter = first.cast_const();
+            while let Some(a) = unsafe { adapter.as_ref() } {
+                let mut address = a.FirstUnicastAddress.cast_const();
+                while let Some(u) = unsafe { address.as_ref() } {
+                    let socket = u.Address.lpSockaddr.cast::<SOCKADDR_IN>();
+                    if let Some(s) = unsafe { socket.as_ref() }.filter(|s| s.sin_family == AF_INET) {
+                        let ip = u32::from_be(unsafe { s.sin_addr.S_un.S_addr });
+                        out.push((ip.into(), u.OnLinkPrefixLength));
+                    }
+                    address = u.Next;
+                }
+                adapter = a.Next;
+            }
+            break;
+        }
+        out
+    }
+
     /// Bytes that nobody can guess.
     pub fn random() -> io::Result<[u8; 32]> {
         let mut bytes = [0; 32];
@@ -528,6 +571,30 @@ mod imp {
                 libc::dup2(nowhere, 2);
             }
         }
+    }
+
+    /// The IPv4 addresses of this computer, with the length of their network part.
+    pub fn networks() -> Vec<(std::net::Ipv4Addr, u8)> {
+        let mut out = Vec::new();
+        let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
+        unsafe {
+            if libc::getifaddrs(&mut first) != 0 {
+                return out;
+            }
+            let of = |a: *mut libc::sockaddr| -> Option<u32> {
+                let known = !a.is_null() && i32::from((*a).sa_family) == libc::AF_INET;
+                known.then(|| u32::from_be((*a.cast::<libc::sockaddr_in>()).sin_addr.s_addr))
+            };
+            let mut at = first;
+            while !at.is_null() {
+                if let (Some(ip), Some(mask)) = (of((*at).ifa_addr), of((*at).ifa_netmask)) {
+                    out.push((ip.into(), mask.leading_ones() as u8));
+                }
+                at = (*at).ifa_next;
+            }
+            libc::freeifaddrs(first);
+        }
+        out
     }
 
     /// Bytes that nobody can guess.

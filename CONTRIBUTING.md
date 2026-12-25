@@ -43,6 +43,8 @@ These were found out by trying. Please do not undo them without checking again.
 - **The key window ignores typing until it has paused.** It comes to the front by itself, and a `y` meant for another window must not allow a key.
 - **Only a key press counts in the key window.** Letting go of Enter is an event too, and once made sherd wait for more lines.
 - **`ssh` gets an answer to password and passphrase questions only.** It asks about unknown servers and one-time codes in the same way.
+- **The other computer runs sherd too, and not only a browser.** A browser would have to trust a certificate nobody vouches for, and whoever is in between could show a forged page that asks for the key.
+- **In the tunnel, the first message of the caller proves nothing.** It can be a recording. Nothing is done before a message arrives that belongs to this very handshake.
 - **A project's `.sessionherd.md` can only tighten the deputy's rules,** because a cloned repository could carry one.
 
 ## Where things are
@@ -62,6 +64,7 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/pages.rs` | The pages for usage, accounts, keys and history: what is on them and what Enter does |
 | `src/jobs.rs` | What can be changed from the screen and from the browser page |
 | `src/web.rs`, `src/web/` | `sherd ui`: a small server and its page, see below |
+| `src/remote.rs` | `sherd share` and `sherd connect`: an encrypted tunnel to the page for another computer in the network |
 | `src/asks.rs` | Permission prompts and questions that wait for an answer from the page |
 | `src/names.rs` | Renames sessions |
 | `src/update.rs` | Finds and installs new versions. Nothing else uses the network |

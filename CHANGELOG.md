@@ -4,6 +4,7 @@ This project follows [Semantic Versioning](https://semver.org).
 
 ## Unreleased
 
+- The page of one computer can be opened on another one in the same network: `sherd share` here, `sherd connect <address>` there. It asks for a key, everything is encrypted, and other networks are refused
 - SSH keys can be saved like other keys: drop the file on the page Keys, or use `sherd key import ~/.ssh/id_ed25519`. `sherd key run --ssh NAME -- ssh ...` logs in with it. The file for `ssh` exists only while the command runs
 - `.env` files and files with a single key can be dropped there too, also several at once
 
