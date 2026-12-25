@@ -43,10 +43,23 @@ pub fn fits(r: &Record, c: &Command, status: Status) -> bool {
     cfg!(windows)
         && matches!(status, Status::Idle | Status::Background)
         && c.now
-        && c.only_message()
+        && c.message_may_go(r, status)
         && !r.deputy
         && r.limit.is_none()
         && r.error.is_none()
+}
+
+/// Why a message still waits next to a background command, for the page.
+pub fn held(r: &Record, c: &Command, now: u64) -> Option<&'static str> {
+    if c.message.is_none() || claude::status_now(r) != Status::Background {
+        return None;
+    }
+    if !fits(r, c, Status::Background) {
+        let change = c.account.is_some() || c.mode.is_some();
+        return Some(if change { "change" } else { "command" });
+    }
+    // Trying takes a moment. After that something else is in the prompt.
+    (now.saturating_sub(c.created) > 12_000).then_some("prompt")
 }
 
 fn wait(most: u64, ready: impl Fn(&Screen) -> bool) -> Option<Screen> {
@@ -96,20 +109,20 @@ fn pasted(message: &str) -> String {
 }
 
 /// Gives the waiting message to the Claude in this terminal. False when it still waits.
-pub fn deliver(tab: &str) -> bool {
+pub fn deliver(r: &Record) -> bool {
+    let tab = &r.tab;
     if !free() {
         return false;
     }
     // Nobody else delivers it from here on.
-    let Some(command) = Command::take_only_message(tab) else {
+    let Some(message) = Command::take_to_type(r, claude::status_now(r)) else {
         return false;
     };
-    let message = command.message.clone().unwrap_or_default();
     hook::remember_files(tab, &message);
     let before = record::load(tab).map_or(0, |r| r.status_at);
     sys::type_text(&pasted(&message));
     if wait(2500, |s| !s.at_start() && s.nothing_follows()).is_none() {
-        let _ = command.send(tab);
+        let _ = Command { message: Some(message), now: true, ..Default::default() }.send(tab);
         return false;
     }
     // A long text takes a moment.
@@ -134,12 +147,13 @@ pub fn deliver(tab: &str) -> bool {
 
 /// `sherd type <tab>`: for a tab whose own sherd is older and cannot do it.
 pub fn run(tab: &str) -> i32 {
-    let ready = record::load(tab).is_some_and(|r| {
+    let done = record::load(tab).is_some_and(|r| {
         r.alive()
             && Command::pending(tab).is_some_and(|c| fits(&r, &c, claude::status_now(&r)))
             && sys::join_terminal(r.claude_pid)
+            && deliver(&r)
     });
-    if ready && deliver(tab) {
+    if done {
         0
     } else {
         1

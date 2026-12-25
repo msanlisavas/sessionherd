@@ -351,11 +351,14 @@ const limitText = s => {
   if (s.limit.handled) return left ? `Limit reached, goes on in ${left}` : 'Limit reached, goes on in a moment';
   return left ? `Limit reached, resets in ${left}` : 'Limit reached';
 };
-/** Next to a background command a message has to be typed, because a restart would end the command. That takes an
- * empty prompt, and Windows. */
-const blocked = s => s.status === 'background' && (!state.types || s.queued && Date.now() - s.queued.created > 12000);
+/** Why a message waits next to a background command. Without a restart, which would end it, sherd has to type. */
+const HELD = {
+  prompt: 'Something is written in its terminal. Claude gets this once the prompt there is empty',
+  change: 'Claude gets it together with the change you made, when the background command has ended',
+  command: 'Claude gets it when the background command has ended',
+};
 /** When Claude gets a message. */
-const whenSent = (s, text = '') => blocked(s) ? state.types ? 'Claude gets it when the prompt in its terminal is empty' : 'Claude gets it when the background command has ended' : s.status === 'background' ? 'Claude gets it in a moment' : !busy(s) ? 'Claude gets it in a moment' : text.startsWith('/') ? 'Sent when Claude is done' : 'Claude gets it after the step it is on';
+const whenSent = (s, text = '') => s.held ? HELD[s.held] : s.status === 'background' && !state.types ? HELD.command : !busy(s) || s.status === 'background' ? 'Claude gets it in a moment' : text.startsWith('/') ? 'Sent when Claude is done' : 'Claude gets it after the step it is on';
 const statusText = s => ({
   needs: s.limit ? limitText(s) : s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
   busy: s.status === 'background' ? 'A command runs in the background' : 'Working',
@@ -1004,7 +1007,7 @@ function Thread({ s, chat, earlier }) {
     ${queued?.message && html`<${You} text=${queued.message} faint about=${html`${whenSent(s, queued.message)}
       <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>${s.status === 'background' ? 'End the command and send now' : 'Interrupt and send now'}</button>
       <button type="button" class="underline hover:text-ink" onClick=${async () => { if (await run({ do: 'unsend', tab: s.tab })) { drafts.set(keyOf(s), queued.message); sent.delete(keyOf(s)); draw(); } }}>Take back</button>`} />`}
-    ${queued && !queued.message && html`<p class="text-center text-xs text-dim">A change follows once Claude is done.</p>`}
+    ${queued && !queued.message && html`<p class="text-center text-xs text-dim">${s.status === 'background' ? 'A change follows when the background command has ended.' : 'A change follows once Claude is done.'}</p>`}
     ${busy(s) && html`<div class="flex items-center gap-2.5 text-sm text-dim"><${Dot} s=${s} />${statusText(s)}</div>`}
     ${s.limit && html`<${AtLimit} s=${s} />`}
     ${s.group === 'needs' && !s.limit && !s.waiting && !s.asking && s.message && html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${s.message}</div>`}`;
