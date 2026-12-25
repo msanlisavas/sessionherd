@@ -698,7 +698,13 @@ impl Pages {
                 self.go(View::KeyValue { name, account, text: String::new() });
             }
             View::KeyValue { name, account, text } => {
-                return self.run(Job::SaveKey { name, value: text, passphrase: None, account })
+                return self.run(Job::SaveKey {
+                    name,
+                    value: text,
+                    passphrase: None,
+                    projects: None,
+                    account,
+                })
             }
             _ => {}
         }

@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.6.2 - 2026-12-25
+
+- Choose on the page Keys who may use a key: every project, or the ones you tick. When you save it or later, and for all keys of a `.env` file at once. Chosen projects no longer ask
+
 ## 0.6.1 - 2026-12-25
 
 - `sherd connect` gives the terminal back. It can be closed, and the connection goes on until the page is closed

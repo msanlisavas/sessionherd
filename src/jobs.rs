@@ -167,6 +167,8 @@ pub enum Job {
         value: String,
         /// Of an SSH key that has one.
         passphrase: Option<String>,
+        /// Who may use it. Without this, whoever could before.
+        projects: Option<Vec<String>>,
         /// An account that pays with it from now on.
         account: Option<String>,
     },
@@ -174,6 +176,12 @@ pub enum Job {
     ImportKeys {
         group: String,
         text: String,
+        projects: Option<Vec<String>>,
+    },
+    /// Exactly these projects may use the keys. `*` stands for all.
+    KeyProjects {
+        names: Vec<String>,
+        projects: Vec<String>,
     },
     Disallow {
         name: String,
@@ -416,19 +424,27 @@ impl Job {
                     )),
                 }
             }
-            Job::SaveKey { name, value, passphrase, account } => {
+            Job::SaveKey { name, value, passphrase, projects, account } => {
                 let place = account.as_deref().map(accounts::place_of).transpose()?;
                 let shown = keys::save(&name, &value, passphrase.as_deref(), place.as_deref())?;
+                if let Some(projects) = &projects {
+                    keys::set_projects(&name, projects)?;
+                }
                 if let Some(account) = account {
                     return Job::Pays { account, how: "api-key".into(), key: Some(name) }.run();
                 }
                 Ok(match shown {
                     true => format!("Saved {name}. It is too short to be hidden if a command prints it."),
+                    false if projects.is_some_and(|p| !p.is_empty()) => format!("Saved {name}"),
                     false => format!("Saved {name}. Each project asks you once before it uses it."),
                 })
             }
-            Job::ImportKeys { group, text } => {
+            Job::ImportKeys { group, text, projects } => {
                 let keys::Imported { hidden, shown, kept } = keys::import_env(&text, group.trim(), None)?;
+                for variable in hidden.iter().chain(&shown).filter(|_| projects.is_some()) {
+                    let name = format!("{}/{variable}", group.trim());
+                    keys::set_projects(&name, projects.as_deref().unwrap_or_default())?;
+                }
                 let saved = hidden.len() + shown.len();
                 let left =
                     if kept.is_empty() { String::new() } else { format!("Not saved: {}", kept.join(", ")) };
@@ -439,6 +455,21 @@ impl Job {
                         Ok(format!("Saved {n} from the file as {}/. {left}", group.trim()).trim().to_string())
                     }
                 }
+            }
+            Job::KeyProjects { names, projects } => {
+                for name in &names {
+                    keys::set_projects(name, &projects)?;
+                }
+                let what =
+                    if let [name] = &names[..] { name.clone() } else { format!("{} keys", names.len()) };
+                Ok(match projects.len() {
+                    0 => format!("Each project asks you before it uses {what}"),
+                    _ if projects.iter().any(|p| p == keys::EVERYWHERE) => {
+                        format!("Every project may use {what}")
+                    }
+                    1 => format!("1 project may use {what}"),
+                    n => format!("{n} projects may use {what}"),
+                })
             }
             Job::Disallow { name, project } => {
                 keys::disallow(&name, &project)?;

@@ -849,6 +849,42 @@ fn the_page_takes_a_whole_env_file() {
 }
 
 #[test]
+fn the_page_says_who_may_use_a_key() {
+    let w = World::new("key-who");
+    fs::create_dir_all(w.root.join("state").join("bin")).unwrap();
+    let program = format!("sherd{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(SHERD, w.root.join("state").join("bin").join(program)).unwrap();
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let work = w.root.join("my work; ö");
+    let ask = |key: &str| w.sherd(&["key", "run", key, "--", "echo ran"]).0;
+    page.run(json!({"do": "save-key", "name": "A", "value": "made-up-1", "projects": ["*"]}));
+    page.run(json!({"do": "save-key", "name": "B", "value": "made-up-2", "projects": []}));
+    page.run(
+        json!({"do": "import-keys", "group": "shop", "text": "X=made-up-3\nY=made-up-4", "projects": [work]}),
+    );
+    assert_eq!([ask("A"), ask("B"), ask("shop/")], [0, 3, 0]);
+    page.run(json!({"do": "key-projects", "names": ["A", "shop/X"], "projects": []}));
+    page.run(json!({"do": "key-projects", "names": ["B"], "projects": [work]}));
+    assert_eq!([ask("A"), ask("B"), ask("shop/X"), ask("shop/Y")], [3, 0, 3, 0]);
+    // A new value does not change who may use it.
+    page.run(json!({"do": "save-key", "name": "B", "value": "made-up-5"}));
+    assert_eq!(ask("B"), 0);
+    let bad = page.ask("POST /do", json!({"do": "key-projects", "names": ["B"], "projects": ["nowhere"]}));
+    assert!(bad["error"].is_string() && ask("B") == 0);
+
+    // Every project is not every account, and an account that pays goes on paying.
+    page.run(json!({"do": "add-account", "name": "work", "apiKey": true}));
+    page.run(json!({"do": "pays", "account": "work", "how": "api-key", "key": "B"}));
+    page.run(json!({"do": "key-projects", "names": ["B"], "projects": ["*"]}));
+    let keys = page.ask("GET /data?keys", Value::Null);
+    let places = keys["keys"][1]["places"].as_array().unwrap();
+    let names: Vec<&str> = places.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["account work", "every project"]);
+}
+
+#[test]
 fn a_command_left_in_the_background_does_not_block() {
     let w = World::new("background");
     fs::write(w.root.join("my work; ö").join("env"), "TOKEN=abcdefgh\n").unwrap();
