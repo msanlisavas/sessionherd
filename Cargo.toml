@@ -9,7 +9,7 @@ repository = "https://github.com/msanlisavas/sessionherd"
 readme = "README.md"
 keywords = ["claude-code", "claude", "session-manager", "terminal", "ai-agents"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = [".github", "docs/demo.gif", "docs/ui.png"]
+exclude = [".github", "docs/*.gif", "docs/*.png", "docs/*.mp4"]
 
 [[bin]]
 name = "sherd"
