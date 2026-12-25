@@ -131,18 +131,30 @@ impl Command {
         .ok()?
     }
 
-    /// A message, and nothing that needs a restart.
-    pub fn only_message(&self) -> bool {
-        let changes = [&self.model, &self.effort, &self.mode, &self.account, &self.deputy_message];
-        self.message.is_some()
-            && !(changes.iter().any(|v| v.is_some()) || self.stop || self.quit || self.force || self.restart)
+    /// Can its message go to Claude without a restart? Next to a background command other changes may have to
+    /// wait for long, so the message goes ahead of them.
+    pub fn message_may_go(&self, r: &Record, status: Status) -> bool {
+        // Claude must not get it with more freedom than the person has chosen for it.
+        let careful =
+            self.mode.is_some() && freedom(self.mode.as_deref()) < freedom(r.permission_mode.as_deref());
+        let changes = self.model.is_some() || self.effort.is_some() || self.mode.is_some() || self.restart;
+        let held =
+            self.stop || self.quit || self.force || self.account.is_some() || self.deputy_message.is_some();
+        self.message.is_some() && !held && !careful && (!changes || status == Status::Background)
     }
 
-    pub fn take_only_message(tab: &str) -> Option<Command> {
-        record::locked(tab, || {
-            let command = Self::pending(tab).filter(Self::only_message)?;
-            fs::remove_file(record::command_path(tab)).ok()?;
-            Some(command)
+    /// Takes out the message if it may go. What else was asked for stays.
+    pub fn take_to_type(r: &Record, status: Status) -> Option<String> {
+        record::locked(&r.tab, || {
+            let mut c = Self::pending(&r.tab).filter(|c| c.message_may_go(r, status))?;
+            let message = c.message.take()?;
+            let path = record::command_path(&r.tab);
+            if c.model.is_some() || c.effort.is_some() || c.mode.is_some() || c.restart {
+                paths::write_json(&path, &c).ok()?;
+            } else {
+                fs::remove_file(path).ok()?;
+            }
+            Some(message)
         })
         .ok()?
     }
@@ -155,6 +167,17 @@ impl Command {
             Some(command)
         })
         .ok()?
+    }
+}
+
+/// How much a permission mode lets Claude do without asking.
+fn freedom(mode: Option<&str>) -> u8 {
+    match mode {
+        Some("plan") => 0,
+        Some("acceptEdits") => 2,
+        Some("auto") => 3,
+        Some("bypassPermissions") => 4,
+        _ => 1,
     }
 }
 
@@ -572,7 +595,7 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
                 && typed::fits(&record, &command, record.status)
                 && not_before.is_none_or(|t| Instant::now() > t)
             {
-                if typed::deliver(tab) {
+                if typed::deliver(&record) {
                     continue;
                 }
                 not_before = Some(Instant::now() + Duration::from_secs(2));
@@ -690,6 +713,23 @@ mod tests {
 
     fn command(created: u64) -> Command {
         Command { model: Some("opus".into()), created, ..Default::default() }
+    }
+
+    #[test]
+    fn a_message_does_not_wait_for_other_changes() {
+        let r = Record { permission_mode: Some("auto".into()), ..Default::default() };
+        let message = || Command { message: Some("go".into()), now: true, ..Default::default() };
+        let may = |c: Command, status| c.message_may_go(&r, status);
+        assert!(may(message(), Status::Idle) && may(message(), Status::Background));
+        let effort = || Command { effort: Some("xhigh".into()), restart: true, ..message() };
+        assert!(may(effort(), Status::Background), "the change waits for the background command");
+        assert!(!may(effort(), Status::Idle), "both follow at once");
+        let mode = |m: &str| Command { mode: Some(m.into()), ..message() };
+        assert!(may(mode("bypassPermissions"), Status::Background));
+        assert!(!may(mode("plan"), Status::Background), "Claude would do it instead of planning it");
+        assert!(!may(Command { account: Some("work".into()), ..message() }, Status::Background));
+        assert!(!may(Command { force: true, ..message() }, Status::Background));
+        assert!(!may(Command { message: None, ..effort() }, Status::Background));
     }
 
     #[test]

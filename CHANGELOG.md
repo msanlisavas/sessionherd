@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.5.2 - 2026-12-25
+
+- A message no longer waits for a background command because another effort or model was chosen before it. Claude gets the message at once, and the change follows when the command has ended
+- The page says why a message waits, instead of "in a moment"
+
 ## 0.5.1 - 2026-12-25
 
 - On Windows, a message reaches a session at once also while a background command runs, and the command goes on. sherd types it into the prompt of the session instead of restarting it. If you have left something half written there, it waits until the prompt is empty

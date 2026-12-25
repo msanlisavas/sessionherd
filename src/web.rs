@@ -383,6 +383,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             (chosen, used) => used.or(chosen.clone()),
         };
         let effort = told.effort.or(r.effort.clone()).or(answered.effort);
+        let queued = Command::pending(&r.tab).filter(|_| live);
         let doing = known.last.clone().filter(|_| r.status == Status::Working && live);
         json!({
             "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
@@ -397,7 +398,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
             "old": if !live || r.runs_since(0, 4) { 0 } else if r.wrapper_version.is_empty() { 2 } else { 1 },
             "tasks": tasks::of(&r.tab), "team": teams.get(&r.session_id),
             "limit": r.limit.as_ref().filter(|_| live).map(|l| json!({"until": l.until, "handled": limits::handled(r)})),
-            "unfinished": r.unfinished(), "queued": Command::pending(&r.tab).filter(|_| live),
+            "unfinished": r.unfinished(), "queued": queued, "held": queued.as_ref().and_then(|c| typed::held(r, c, paths::now_ms())),
             "message": r.error.as_ref().or(r.question.as_ref()).unwrap_or(&r.last_message),
         })
     };
