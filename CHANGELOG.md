@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.6.0 - 2026-12-25
 
 - The page of one computer can be opened on another one in the same network: `sherd share` here, `sherd connect <address>` there. It asks for a key, everything is encrypted, and other networks are refused
 - Building sherd needs Rust 1.87 or newer
