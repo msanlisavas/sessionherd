@@ -7,6 +7,7 @@ This project follows [Semantic Versioning](https://semver.org).
 - On Windows, a message reaches a session at once also while a background command runs, and the command goes on. sherd types it into the prompt of the session instead of restarting it. If you have left something half written there, it waits until the prompt is empty
 - Sessions that are ready are no longer restarted for a message on Windows, so it arrives faster and a `/loop` goes on
 - What was pasted into a terminal is shown in the chat
+- Closing a session no longer closes a tab whose script was just about to go on with its next program
 
 ## 0.5.0 - 2026-12-24
 
