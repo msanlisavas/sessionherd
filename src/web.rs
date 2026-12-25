@@ -7,8 +7,8 @@ use crate::{
     claude, deputy, diff, files, find, groups, install,
     jobs::Job,
     keep, keys, limits, notes, paths,
-    record::{Record, Status},
-    repos, statusline, sys, tasks, terminal,
+    record::{self, Record, Status},
+    repos, statusline, sys, tasks, terminal, typed,
     ui::{App, Kind, Row},
     update, usage, view,
     wrapper::Command,
@@ -270,10 +270,12 @@ impl Server {
     fn watch(&self) {
         let mut app = App::for_page();
         let mut glances = Glances::new();
+        let mut tried = HashMap::new();
         loop {
             let shared = self.shared();
             drop(self.changed.wait_while(shared, |s| s.pages == 0).unwrap_or_else(PoisonError::into_inner));
             app.load();
+            type_for_older(&mut tried);
             let text = state(&app, &mut glances).to_string();
             let mut shared = self.shared();
             if shared.text != text {
@@ -293,6 +295,26 @@ impl Server {
         let patience = if shared.code.is_some() { patience * 25 } else { patience };
         shared.over
             || shared.pages == 0 && shared.alone.is_some_and(|t| t.elapsed() > Duration::from_secs(patience))
+    }
+}
+
+/// The sherd in a tab may be too old to type a message next to a background command. This one can do it.
+fn type_for_older(tried: &mut HashMap<String, Instant>) {
+    let waits = |r: &Record| {
+        r.wrapper_version != update::HERE
+            && Command::pending(&r.tab).is_some_and(|c| {
+                let status = claude::status_now(r);
+                status == Status::Background && typed::fits(r, &c, status)
+            })
+    };
+    for r in record::running().iter().filter(|r| waits(r)) {
+        if tried.get(&r.tab).is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            continue;
+        }
+        tried.insert(r.tab.clone(), Instant::now());
+        if let Ok(exe) = env::current_exe() {
+            let _ = sys::spawn_apart(std::process::Command::new(exe).args(["type", &r.tab]));
+        }
     }
 }
 
@@ -399,7 +421,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
         "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(), "voice": paths::config()["voice"],
-        "version": update::HERE, "update": update::available(),
+        "version": update::HERE, "types": cfg!(windows), "update": update::available(),
     })
 }
 

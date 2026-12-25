@@ -7,7 +7,7 @@ use crate::{
     limits, notify, paths,
     paths::now_ms,
     record::{self, Record, Status},
-    sys, tasks, terminal,
+    sys, tasks, terminal, typed,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -127,6 +127,22 @@ impl Command {
                 fs::remove_file(record::command_path(tab)).ok()?;
             }
             Some(message)
+        })
+        .ok()?
+    }
+
+    /// A message, and nothing that needs a restart.
+    pub fn only_message(&self) -> bool {
+        let changes = [&self.model, &self.effort, &self.mode, &self.account, &self.deputy_message];
+        self.message.is_some()
+            && !(changes.iter().any(|v| v.is_some()) || self.stop || self.quit || self.force || self.restart)
+    }
+
+    pub fn take_only_message(tab: &str) -> Option<Command> {
+        record::locked(tab, || {
+            let command = Self::pending(tab).filter(Self::only_message)?;
+            fs::remove_file(record::command_path(tab)).ok()?;
+            Some(command)
         })
         .ok()?
     }
@@ -515,6 +531,7 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
     let mut launched = Instant::now();
     let mut relaunched = false;
     let mut told_ready = false;
+    let mut not_before = None;
     let mut ticks = 0u32;
     loop {
         match child.try_wait() {
@@ -550,6 +567,16 @@ fn supervise(claude: &Program, tab: &str, args: &[String], first_start: bool) ->
                 continue;
             }
             record.status = claude::status_now(&record);
+            // Without a restart if the prompt is free. A test or a pipe has none.
+            if terminal.is_one()
+                && typed::fits(&record, &command, record.status)
+                && not_before.is_none_or(|t| Instant::now() > t)
+            {
+                if typed::deliver(tab) {
+                    continue;
+                }
+                not_before = Some(Instant::now() + Duration::from_secs(2));
+            }
             match decide(&record, &command, sys::input_idle_secs(), quiet, now_ms()) {
                 Decision::Now => {
                     let Some(command) = Command::take(tab) else {

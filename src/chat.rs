@@ -65,8 +65,23 @@ fn between<'a>(text: &'a str, a: &str, b: &str) -> Option<&'a str> {
     Some(&rest[..rest.find(b)?])
 }
 
+/// Claude Code marks what was pasted into the terminal with a tag that the user never sees.
+fn without_paste_tags(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("<pasted_content id=\"").or_else(|| rest.find("</pasted_content")) {
+        let Some(len) = rest[at..].find('>') else {
+            break;
+        };
+        out += &rest[..at];
+        rest = &rest[at + len + 1..];
+    }
+    out + rest
+}
+
 /// What a text of the user is: typed, a slash command, or written by the program.
 fn typed(text: &str) -> Option<Value> {
+    let text = without_paste_tags(text);
     let text = text.trim();
     if text.starts_with("[Request interrupted") {
         return Some(json!({"kind": "note", "text": "Interrupted"}));
@@ -294,6 +309,13 @@ pub fn file_of(tab: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_text_is_shown_without_its_tag() {
+        let text = "Look:\n<pasted_content id=\"075f\">\nline <b>\n</pasted_content id=\"075f\">\nplease";
+        assert_eq!(typed(text).unwrap()["text"], "Look:\n\nline <b>\n\nplease");
+        assert!(typed("<system-reminder>x</system-reminder>").is_none());
+    }
 
     #[test]
     fn knows_where_a_session_worked_last() {

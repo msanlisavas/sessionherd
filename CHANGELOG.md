@@ -2,6 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.5.1 - 2026-12-25
+
+- On Windows, a message reaches a session at once also while a background command runs, and the command goes on. sherd types it into the prompt of the session instead of restarting it. If you have left something half written there, it waits until the prompt is empty
+- Sessions that are ready are no longer restarted for a message on Windows, so it arrives faster and a `/loop` goes on
+- What was pasted into a terminal is shown in the chat
+
 ## 0.5.0 - 2026-12-24
 
 - Speak instead of typing: a microphone beside the message box, the queue and the notes. What you say becomes text that you can still change, and is sent when you send it. The browser turns it into text, which in Chrome and Edge is done by Google and Microsoft. sherd says so before the first use

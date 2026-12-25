@@ -17,6 +17,7 @@ impl Process {
 #[cfg(windows)]
 mod imp {
     use super::Process;
+    use crate::typed::Screen;
     use std::{
         io,
         os::windows::io::AsRawHandle,
@@ -164,6 +165,10 @@ mod imp {
             }
         }
 
+        pub fn is_one(&self) -> bool {
+            self.0.is_some()
+        }
+
         pub fn restore(&self) {
             if let Some((input, output)) = self.0 {
                 unsafe {
@@ -231,6 +236,84 @@ mod imp {
         }
     }
 
+    fn console(name: &str) -> Option<std::fs::File> {
+        std::fs::OpenOptions::new().read(true).write(true).open(name).ok()
+    }
+
+    /// Leaves the terminal of this program for the one of another.
+    pub fn join_terminal(pid: u32) -> bool {
+        unsafe {
+            FreeConsole();
+            AttachConsole(pid) != 0 && SetConsoleCtrlHandler(Some(on_ctrl), 1) != 0
+        }
+    }
+
+    /// What the terminal shows where the cursor is.
+    pub fn screen() -> Option<Screen> {
+        let out = console("CONOUT$")?;
+        let out = out.as_raw_handle();
+        unsafe {
+            let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+            if GetConsoleScreenBufferInfo(out, &mut info) == 0 {
+                return None;
+            }
+            let at = info.dwCursorPosition;
+            let line = |y: i16| {
+                let mut text = vec![0u16; info.dwSize.X.max(0) as usize];
+                let mut read = 0;
+                if y >= 0 {
+                    let from = COORD { X: 0, Y: y };
+                    ReadConsoleOutputCharacterW(out, text.as_mut_ptr(), text.len() as u32, from, &mut read);
+                }
+                // One per column: halves of a pair do not matter here.
+                text[..read as usize]
+                    .iter()
+                    .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+                    .collect::<Vec<char>>()
+            };
+            Some(Screen {
+                column: at.X.max(0) as usize,
+                line: at.Y.max(0) as usize,
+                above: line(at.Y - 1).into_iter().collect(),
+                row: line(at.Y),
+            })
+        }
+    }
+
+    fn press(keys: impl Iterator<Item = (u16, u16)>) {
+        let Some(input) = console("CONIN$") else {
+            return;
+        };
+        let record = |(key, unit): (u16, u16), down: i32| INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            Event: INPUT_RECORD_0 {
+                KeyEvent: KEY_EVENT_RECORD {
+                    bKeyDown: down,
+                    wRepeatCount: 1,
+                    wVirtualKeyCode: key,
+                    wVirtualScanCode: 0,
+                    uChar: KEY_EVENT_RECORD_0 { UnicodeChar: unit },
+                    dwControlKeyState: 0,
+                },
+            },
+        };
+        let records: Vec<INPUT_RECORD> = keys.flat_map(|k| [record(k, 1), record(k, 0)]).collect();
+        for some in records.chunks(2000) {
+            let mut written = 0;
+            unsafe {
+                WriteConsoleInputW(input.as_raw_handle(), some.as_ptr(), some.len() as u32, &mut written)
+            };
+        }
+    }
+
+    pub fn type_text(text: &str) {
+        press(text.encode_utf16().map(|unit| (0, unit)));
+    }
+
+    pub fn press_enter() {
+        press([(13, 13)].into_iter());
+    }
+
     /// Seconds since the keyboard or mouse was last used.
     pub fn input_idle_secs() -> Option<u64> {
         unsafe {
@@ -243,6 +326,7 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use super::Process;
+    use crate::typed::Screen;
     use std::{
         collections::HashMap,
         io,
@@ -400,6 +484,10 @@ mod imp {
             }
         }
 
+        pub fn is_one(&self) -> bool {
+            self.0.is_some()
+        }
+
         pub fn restore(&self) {
             if let Some(modes) = &self.0 {
                 unsafe { libc::tcsetattr(0, libc::TCSANOW, modes) };
@@ -448,6 +536,19 @@ mod imp {
         io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
         Ok(bytes)
     }
+
+    // A program may not type in a terminal here: Linux and macOS have closed or restricted the way to do it.
+    pub fn join_terminal(_: u32) -> bool {
+        false
+    }
+
+    pub fn screen() -> Option<Screen> {
+        None
+    }
+
+    pub fn type_text(_: &str) {}
+
+    pub fn press_enter() {}
 
     /// Seconds since something was typed in this terminal.
     pub fn input_idle_secs() -> Option<u64> {
