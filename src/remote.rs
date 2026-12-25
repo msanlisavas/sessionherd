@@ -3,7 +3,7 @@
 //! Only somebody with the key gets in. The key never travels: both sides prove that they have it with the Noise
 //! protocol (NNpsk0), which also encrypts everything and changes its keys with every connection. The other
 //! computer runs sherd too, because a browser alone could be shown a forged page that asks for the key.
-use crate::{bulk, keys, paths, sys, vault, web};
+use crate::{bulk, keys, paths, sys, update, vault, web};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use snow::{Builder, HandshakeState, StatelessTransportState};
@@ -234,6 +234,9 @@ struct Running {
     pid: u32,
     start: u64,
     port: u16,
+    /// Of the sherd that runs it. Before 0.6.1 it did not say.
+    #[serde(default)]
+    version: String,
 }
 
 fn state_file() -> PathBuf {
@@ -321,7 +324,8 @@ fn serve() -> Result<i32, String> {
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let page = web::shared().map_err(|e| e.to_string())?;
     let pid = std::process::id();
-    let me = Running { pid, start: sys::start_time(pid).unwrap_or_default(), port };
+    let me =
+        Running { pid, start: sys::start_time(pid).unwrap_or_default(), port, version: update::HERE.into() };
     paths::write_json(&state_file(), &me).map_err(|e| e.to_string())?;
     println!("{READY}");
     let _ = io::stdout().flush();
@@ -376,6 +380,10 @@ fn serve() -> Result<i32, String> {
     }
     // Ends every connection with it.
     Ok(0)
+}
+
+pub fn is_shared() -> bool {
+    running().is_some()
 }
 
 fn stop() -> bool {
@@ -511,6 +519,10 @@ pub fn share(args: &[String]) -> Result<i32, String> {
         // A page that still runs with a key that was deleted.
         stop();
         save_new_key()?;
+    }
+    if running().is_some_and(|r| r.version != update::HERE) {
+        stop();
+        println!("It was still shared by another version of sherd. That one was ended, so connect again.");
     }
     let now = match running() {
         Some(r) => r,

@@ -1307,6 +1307,16 @@ fn another_computer_gets_in_with_the_key_only() {
     let evil = format!("{}Origin: http://localhost:3000\r\n", page.headers());
     assert_eq!(page.raw("POST /do", &evil, "{}").0, 403);
 
+    // One that an older sherd left running is replaced, with the same key.
+    let file = w.root.join("state").join("share.json");
+    let mut old: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let pid = old["pid"].clone();
+    old.as_object_mut().unwrap().remove("version");
+    fs::write(&file, old.to_string()).unwrap();
+    assert_eq!(share(&w, &["share"]).0, key);
+    let now: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert!(now["pid"] != pid && now["version"].is_string(), "{now}");
+
     // A new key ends what the old one opened.
     let (new, address) = share(&w, &["share", "new-key"]);
     assert_ne!(new, key);

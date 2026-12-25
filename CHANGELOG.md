@@ -5,6 +5,7 @@ This project follows [Semantic Versioning](https://semver.org).
 ## 0.6.1 - 2026-12-25
 
 - `sherd connect` gives the terminal back. It can be closed, and the connection goes on until the page is closed
+- After an update, `sherd share` renews a page that is still shared by the old version. It used to go on with the old one
 
 ## 0.6.0 - 2026-12-25
 
