@@ -2,6 +2,7 @@
 use crate::{
     bulk, paths,
     redact::{self, Redactor},
+    sshkey::{self, KeyFile},
     sys, terminal,
     vault::{self, Key},
 };
@@ -29,6 +30,7 @@ const HELP: &str = "sherd key: let commands use keys that Claude does not see
   sherd key                          The saved keys and the projects that may use them
   sherd key add NAME                 Save or replace a key
   sherd key import .env [--as shop]  Save what is in a file, as shop/NAME
+  sherd key import id_ed25519        Save an SSH key file
   sherd key allow NAME               Allow a key in this folder
   sherd key remove NAME [...]        Delete keys, or all of them with --all
   sherd key log                      When which command used a key
@@ -36,11 +38,13 @@ const HELP: &str = "sherd key: let commands use keys that Claude does not see
   sherd key run NAME -- command      Run a command with the key in the variable NAME
       VAR=NAME                         in another variable
       shop/                            every key that begins with shop/
-      --ssh NAME                       answers the password or passphrase question of ssh
+      --ssh NAME                       logs in with an SSH key, password or passphrase
       -- 'one text with $NAME'         runs it in a shell, which fills in the variable";
 
 /// Set for ssh, which then starts sherd to ask for the password.
 pub const ASKPASS_VAR: &str = "SESSIONHERD_ASKPASS";
+/// Set when only the passphrase of an SSH key may be told, and not to a server that asks for a password.
+pub const KEY_ONLY_VAR: &str = "SESSIONHERD_ASKPASS_KEY";
 /// Begins what is allowed to use a key when that is an account and not a project.
 pub const ACCOUNT: &str = "account:";
 const LOG_LIMIT: u64 = 1_000_000;
@@ -89,6 +93,8 @@ pub struct Overview {
     pub name: String,
     pub projects: Vec<String>,
     pub hidden: bool,
+    /// It is an SSH key.
+    pub ssh: bool,
     pub error: Option<String>,
 }
 
@@ -96,7 +102,8 @@ pub fn overview() -> Vec<Overview> {
     let one = |name: String| match vault::get(&name) {
         Ok(key) => {
             let key = key?;
-            Some(Overview { name, projects: key.projects, hidden: key.hide, error: None })
+            let ssh = sshkey::is_saved(&key.value);
+            Some(Overview { name, projects: key.projects, hidden: key.hide, ssh, error: None })
         }
         Err(e) => Some(Overview { name, error: Some(e), ..Default::default() }),
     };
@@ -112,17 +119,21 @@ pub fn place_name(place: &str) -> String {
 }
 
 /// Saves what a person typed. Permissions of the old value stay. True if commands may show it.
-pub fn save(name: &str, value: &str, project: Option<&str>) -> Result<bool, String> {
-    let value = value.trim().to_string();
+pub fn save(
+    name: &str,
+    value: &str,
+    passphrase: Option<&str>,
+    project: Option<&str>,
+) -> Result<bool, String> {
+    let ssh = sshkey::read(value)?;
+    let passphrase = passphrase.filter(|p| ssh.is_some() && !p.is_empty()).map(String::from);
+    let value = ssh.clone().unwrap_or_else(|| value.trim().to_string());
     if value.is_empty() {
         return Err("nothing was typed".into());
     }
     // Whoever pasted the first line of a file expects the rest to be saved too.
-    if value.contains('\n') || value.starts_with("-----BEGIN") {
-        return Err(
-            "only a single line can be saved. Leave an SSH key file where it is and save its passphrase"
-                .into(),
-        );
+    if ssh.is_none() && (value.contains('\n') || value.starts_with("-----BEGIN")) {
+        return Err("only a single line or a whole SSH key can be saved".into());
     }
     if let Some(why) = vault::problem() {
         return Err(why.into());
@@ -132,7 +143,7 @@ pub fn save(name: &str, value: &str, project: Option<&str>) -> Result<bool, Stri
         projects.push(project.to_string());
     }
     let short = value.len() < redact::SHORTEST;
-    vault::set(name, &Key { value, projects, hide: !short })?;
+    vault::set(name, &Key { value, projects, hide: !short, passphrase })?;
     Ok(short)
 }
 
@@ -174,6 +185,7 @@ pub fn by_hand() -> bool {
 }
 
 pub fn main(args: &[String]) -> Result<i32, String> {
+    sshkey::sweep();
     let Some((command, rest)) = args.split_first() else {
         return list();
     };
@@ -260,7 +272,11 @@ fn list() -> Result<i32, String> {
         match vault::get(&name) {
             Ok(Some(key)) => {
                 let folders: Vec<_> = key.projects.iter().map(|p| paths::with_tilde(p)).collect();
-                let shown = if key.hide { "" } else { "  (shown in output)" };
+                let shown = match key.hide {
+                    true if sshkey::is_saved(&key.value) => "  (SSH key)",
+                    true => "",
+                    false => "  (shown in output)",
+                };
                 let folders = if folders.is_empty() { "no project yet".into() } else { folders.join(", ") };
                 println!("{name}  {folders}{shown}");
             }
@@ -304,36 +320,80 @@ fn is_secret(name: &str, value: &str) -> bool {
     value.len() >= redact::SHORTEST && (random || login || WORDS.iter().any(|w| name.contains(w)))
 }
 
+/// The names of what was in a .env file.
+#[derive(Default)]
+pub struct Imported {
+    pub hidden: Vec<String>,
+    pub shown: Vec<String>,
+    /// Not saved, and why.
+    pub kept: Vec<String>,
+}
+
+/// Saves the lines of a .env file as `group/NAME`.
+pub fn import_env(text: &str, group: &str, project: Option<&str>) -> Result<Imported, String> {
+    if let Some(why) = vault::problem() {
+        return Err(why.into());
+    }
+    let mut out = Imported::default();
+    for (variable, value) in parse_env(text) {
+        let name = format!("{group}/{variable}");
+        if value.is_empty() || !is_variable(&variable) || !vault::valid(&name) {
+            out.kept.push(format!("{} (empty or not a usable name)", paths::short(&variable, 40)));
+            continue;
+        }
+        let old = vault::get(&name)?;
+        // Another program must not be able to swap a key the person saved.
+        if old.as_ref().is_some_and(|k| k.value != value) {
+            out.kept
+                .push(format!("{variable} (another value is saved; change it with sherd key add {name})"));
+            continue;
+        }
+        let hide = is_secret(&variable, &value);
+        let mut key = old.unwrap_or(Key { value, hide, ..Default::default() });
+        if let Some(project) = project.filter(|p| !allowed(&key, p)) {
+            key.projects.push(project.into());
+        }
+        vault::set(&name, &key)?;
+        if hide { &mut out.hidden } else { &mut out.shown }.push(variable);
+    }
+    Ok(out)
+}
+
+fn import_ssh(path: &str, key: &str, name: Option<String>, project: &str) -> Result<i32, String> {
+    let file = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+    let name = name.unwrap_or_else(|| file.trim_end_matches(".pem").trim_end_matches(".key").to_string());
+    if !vault::valid(&name) {
+        return Err(format!("{} is no name for a key. Choose one: --as my-server", paths::clean(&name)));
+    }
+    let old = vault::get(&name)?;
+    // Another program must not be able to swap a key the person saved.
+    if old.as_ref().is_some_and(|k| k.value != key) {
+        return Err(format!("another key is saved as {name}. Choose a name: --as my-server"));
+    }
+    let passphrase = old.and_then(|k| k.passphrase);
+    save(&name, key, passphrase.as_deref(), Some(project))?;
+    println!("Saved the SSH key {name} for {}", paths::with_tilde(project));
+    if sshkey::locked(key) && passphrase.is_none() {
+        println!("It has a passphrase, which is still missing. Add it in sherd ui: Keys, then Replace");
+    }
+    println!("Use it with: sherd key run --ssh {name} -- ssh me@example.com");
+    Ok(0)
+}
+
 fn import(args: &[String]) -> Result<i32, String> {
     let project = project();
     let folder = Path::new(&project).file_name().unwrap_or_default().to_string_lossy();
     let (path, group) = match args {
         [path] => (path, folder.replace(|c: char| !c.is_ascii_alphanumeric() && !"_.-".contains(c), "-")),
         [path, flag, group] if flag == "--as" => (path, group.trim_end_matches('/').to_string()),
-        _ => return Err("use: sherd key import .env [--as shop]".into()),
+        _ => return Err("use: sherd key import .env [--as shop], or the file of an SSH key".into()),
     };
     let text = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let (mut hidden, mut shown, mut kept) = (Vec::new(), Vec::new(), Vec::new());
-    for (variable, value) in parse_env(&paths::decode(&text)) {
-        let name = format!("{group}/{variable}");
-        if value.is_empty() || !is_variable(&variable) || !vault::valid(&name) {
-            kept.push(format!("{} (empty or not a usable name)", paths::short(&variable, 40)));
-            continue;
-        }
-        let old = vault::get(&name)?;
-        // Another program must not be able to swap a key the person saved.
-        if old.as_ref().is_some_and(|k| k.value != value) {
-            kept.push(format!("{variable} (another value is saved; change it with sherd key add {name})"));
-            continue;
-        }
-        let hide = is_secret(&variable, &value);
-        let mut key = old.unwrap_or(Key { value, projects: Vec::new(), hide });
-        if !allowed(&key, &project) {
-            key.projects.push(project.clone());
-        }
-        vault::set(&name, &key)?;
-        if hide { &mut hidden } else { &mut shown }.push(variable);
+    let text = paths::decode(&text);
+    if let Some(key) = sshkey::read(&text)? {
+        return import_ssh(path, &key, args.get(2).map(|_| group), &project);
     }
+    let Imported { hidden, shown, kept } = import_env(&text, &group, Some(&project))?;
     if hidden.len() + shown.len() == 0 && kept.is_empty() {
         return Err(format!("{path} has no lines like NAME=value"));
     }
@@ -460,25 +520,48 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
     }
 
-    let mut command = command_for(&plan.command);
     let mut redactor = Redactor::default();
-    let mut fetch = |name: &str| -> Result<String, String> {
+    let mut fetch = |name: &str| -> Result<Key, String> {
         let key = vault::get(name)?.ok_or_else(|| format!("there is no key {name}"))?;
         if key.hide {
             redactor.add(name, &key.value);
         }
-        Ok(key.value)
+        if let Some(passphrase) = &key.passphrase {
+            redactor.add(name, passphrase);
+        }
+        Ok(key)
+    };
+    let login = plan.ssh.as_deref().map(&mut fetch).transpose()?;
+    // Deleted at the end of this function, when the command is done.
+    let key_file = match &login {
+        Some(key) if sshkey::is_saved(&key.value) => Some(KeyFile::new(&key.value)?),
+        _ => None,
+    };
+    let mut command = match &key_file {
+        Some(file) => {
+            let mut command = command_for(&file.add_to(&plan.command));
+            command.env("GIT_SSH_COMMAND", file.command()).env("RSYNC_RSH", file.command());
+            command.env("SSH_KEY_FILE", file.path());
+            command
+        }
+        None => command_for(&plan.command),
     };
     for (variable, name) in &plan.variables {
-        command.env(variable, fetch(name)?);
+        command.env(variable, fetch(name)?.value);
     }
-    if let Some(name) = &plan.ssh {
+    if let Some(login) = login {
         let me = env::current_exe().map_err(|e| e.to_string())?;
         command
-            .env(ASKPASS_VAR, fetch(name)?)
+            .env(
+                ASKPASS_VAR,
+                if key_file.is_some() { login.passphrase.unwrap_or_default() } else { login.value },
+            )
             // The ssh of Git for Windows takes forward slashes only, the one of Windows both.
             .env("SSH_ASKPASS", me.to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\" }))
             .env("SSH_ASKPASS_REQUIRE", "force");
+        if key_file.is_some() {
+            command.env(KEY_ONLY_VAR, "1");
+        }
         if env::var_os("DISPLAY").is_none() {
             command.env("DISPLAY", ":0");
         }
@@ -488,6 +571,10 @@ fn run(args: &[String]) -> Result<i32, String> {
 
     // At a terminal of their own a person sees the program as it is, with colours and questions.
     if by_hand() && io::stderr().is_terminal() {
+        if key_file.is_some() {
+            // Ctrl+C would end this program before it has deleted the file.
+            sys::leave_ctrl_c_to_child();
+        }
         let status = command.status().map_err(|e| cannot_start(&plan.command[0], e))?;
         return Ok(status.code().unwrap_or(1));
     }
@@ -554,13 +641,20 @@ fn pump(
 /// a new server must not be trusted, or a one-time code be sent a password, without anybody looking.
 pub fn askpass(question: &str) -> i32 {
     let q = question.to_lowercase();
+    let key_only = env::var_os(KEY_ONLY_VAR).is_some();
+    let wanted = q.contains("passphrase") || q.contains("password") && !key_only;
     match env::var(ASKPASS_VAR) {
-        Ok(value) if (q.contains("password") || q.contains("passphrase")) && !q.contains("yes/no") => {
+        Ok(value) if wanted && !value.is_empty() && !q.contains("yes/no") => {
             println!("{value}");
             0
         }
         _ => {
             eprintln!("sherd: not answered: {}", paths::clean(question));
+            if q.contains("passphrase") {
+                eprintln!(
+                    "sherd: the passphrase of this key is not saved. Add it in sherd ui: Keys, then Replace."
+                );
+            }
             if q.contains("yes/no") {
                 eprintln!("sherd: this server is new. Connect to it once yourself to check that it is the right one.");
             }
@@ -744,11 +838,11 @@ fn ask_key(name: &str, project: &str, command: &str) -> bool {
         }
         // Whoever pasted the first line of a file expects the rest to be saved too.
         if value.contains('\n') || value.starts_with("-----BEGIN") {
-            say("\n  Only a single line can be saved. Leave an SSH key file where it is\n  and paste its passphrase here:\n");
+            say("\n  Only a single line can be pasted here. To save an SSH key file, press Esc\n  and drop it on the page Keys of sherd ui. Or paste the key here:\n");
             continue;
         }
         let count = value.chars().count();
-        let short = match save(name, &value, Some(project)) {
+        let short = match save(name, &value, None, Some(project)) {
             Ok(short) => short,
             Err(e) => {
                 say(&format!("\n\n  ! Not saved: {e}\n"));

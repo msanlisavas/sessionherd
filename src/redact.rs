@@ -53,6 +53,14 @@ impl Redactor {
                 }
             }
         }
+        // An SSH key can also be printed with other line breaks, or in part.
+        if value.contains('\n') {
+            for line in value.lines().filter(|l| l.len() >= 16 && !l.starts_with("-----")) {
+                if !self.patterns.iter().any(|(p, _)| p == line.as_bytes()) {
+                    self.patterns.push((line.into(), shown.clone()));
+                }
+            }
+        }
         self.patterns.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
     }
 
@@ -140,6 +148,13 @@ mod tests {
         assert!(!r.text("YWJjIi8rZGVmZ2g=").contains("YWJj"));
         assert_eq!(r.text("cut abc\"/+de"), "cut [key K]");
         assert_eq!(with("postgres://me:s3cr3t-pw@db/x").text("password s3cr3t-pw"), "password [key K]");
+    }
+
+    #[test]
+    fn a_key_of_several_lines_is_found_in_parts() {
+        let r = with("-----BEGIN X-----\nabcdefghijklmnopqr\n0123456789abcdefgh\n-----END X-----\n");
+        assert_eq!(r.text("a\r\nabcdefghijklmnopqr\r\nb"), "a\r\n[key K]\r\nb");
+        assert_eq!(r.text("0123456789abcdefgh"), "[key K]");
     }
 
     #[test]

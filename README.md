@@ -224,7 +224,7 @@ When a session changes a file that another open session changed within the last 
 
 ## Keys
 
-Claude can use your API keys, `.env` values and SSH passphrases without having them in the chat. There is nothing to learn: say what you want done. When a key is missing, Claude asks for it by name and a small window opens:
+Claude can use your API keys, `.env` values, SSH keys and passphrases without having them in the chat. There is nothing to learn: say what you want done. When a key is missing, Claude asks for it by name and a small window opens:
 
 ```
   A key is needed
@@ -244,13 +244,16 @@ Your operating system encrypts it: DPAPI on Windows, the Keychain on macOS, the 
 |---|---|
 | See your keys and which projects may use them | `sherd key` |
 | Move a `.env` file into sherd | `sherd key import .env` |
+| Save an SSH key | Drop the file on the page Keys of `sherd ui`, or `sherd key import ~/.ssh/id_ed25519` |
 | Run something with a key yourself | `sherd key run STRIPE_KEY -- npm test` |
-| Use a server whose password or passphrase you saved | `sherd key run --ssh my-server -- ssh deploy@example.com` |
+| Use a server whose SSH key, password or passphrase you saved | `sherd key run --ssh my-server -- ssh deploy@example.com` |
 | Replace or delete a key | `sherd key add STRIPE_KEY`, `sherd key remove STRIPE_KEY` |
 | See when a key was used, and by which command | `sherd key log` |
 
 > [!WARNING]
 > This keeps keys out of chats, logs and commits. **It does not stop a session that sets out to steal one.** The command that gets a key can send it anywhere, only the usual spellings of a key are hidden in output, and programs that run as you can reach what you saved. Allow a key only in projects you trust, and prefer keys with few rights.
+
+An SSH key is encrypted like the others. Because `ssh` only reads keys from files, it is written to `~/.sessionherd/key-files` while a command uses it and deleted afterwards. If sherd itself is ended by force, the file is deleted the next time you use `sherd key` or open `sherd ui`. The file you dropped stays where it was: delete it yourself if you no longer want it there.
 
 Linux needs `secret-tool` (package `libsecret-tools` or `libsecret`) and an unlocked keyring, so servers without a desktop are not supported yet. Without a window, over SSH for example, sherd says which command to run yourself.
 

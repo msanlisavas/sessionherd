@@ -73,6 +73,7 @@ These were found out by trying. Please do not undo them without checking again.
 | `src/repos.rs` | Finding repositories and starting sessions in them |
 | `src/cmd.rs` | Macros for cmd.exe |
 | `src/keys.rs` | `sherd key`: asking the person, running commands with keys, answering ssh |
+| `src/sshkey.rs` | SSH keys: what is one, and the file that `ssh` gets for a moment |
 | `src/vault.rs` | Saved keys, encrypted by the operating system |
 | `src/redact.rs` | Taking keys out of output |
 | `src/accounts.rs` | Which account, meaning which Claude folder, a project uses |

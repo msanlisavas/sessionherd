@@ -28,6 +28,7 @@ mod paths;
 mod record;
 mod redact;
 mod repos;
+mod sshkey;
 mod statusline;
 mod sys;
 mod tasks;
@@ -269,7 +270,10 @@ fn main() {
     }));
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     let code = match args.split_first() {
-        Some((question, [])) if std::env::var_os(keys::ASKPASS_VAR).is_some() && question.contains(' ') => {
+        Some((question, []))
+            if [keys::ASKPASS_VAR, keys::KEY_ONLY_VAR].iter().any(|v| std::env::var_os(v).is_some())
+                && question.contains(' ') =>
+        {
             keys::askpass(question)
         }
         None => ui::run(),

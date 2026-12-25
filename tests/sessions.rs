@@ -796,6 +796,58 @@ fn ssh_gets_a_password_but_no_other_answer() {
     assert_eq!(ask("Verification code: ").0, 1);
 }
 
+/// Made up, but it begins like a real one that has no passphrase.
+const SSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2g\r\nmadeupmadeupmadeupmadeup1234567890\r\n-----END OPENSSH PRIVATE KEY-----";
+
+#[test]
+fn ssh_gets_a_saved_key_only_while_it_runs() {
+    let w = World::new("ssh-key");
+    let files = w.root.join("state").join("key-files");
+    fs::write(w.root.join("my work; ö").join("box.pem"), SSH_KEY).unwrap();
+    let (code, text) = w.sherd(&["key", "import", "box.pem"]);
+    assert!(code == 0 && text.contains("SSH key box") && !text.contains("madeup"), "{text}");
+    assert!(w.sherd(&["key"]).1.contains("(SSH key)"));
+
+    // The shell reads the file; what it prints of the key is hidden.
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("1-1"), "left behind").unwrap();
+    let script = "grep -c . \"$SSH_KEY_FILE\"; cat \"$SSH_KEY_FILE\"; echo \"$GIT_SSH_COMMAND\"";
+    let (code, text) = w.sherd(&["key", "run", "--ssh", "box", "--", script]);
+    assert!(code == 0 && text.starts_with('4') && text.contains("[key box]"), "{text}");
+    assert!(text.contains("ssh -i '") && !text.contains("madeup"), "{text}");
+    assert_eq!(fs::read_dir(&files).unwrap().count(), 0, "a key was left on the disk");
+
+    // A server that asks for a password gets none, least of all the passphrase of the key.
+    let mut page = Page::new(&w);
+    page.enter();
+    let locked = SSH_KEY.replace("AAAABG5vbmU", "AAAACmFlczI");
+    page.run(json!({"do": "save-key", "name": "locked", "value": locked, "passphrase": "correct horse"}));
+    let keys = page.ask("GET /data?keys", Value::Null);
+    assert_eq!(keys["keys"][1]["ssh"], true);
+    assert!(!keys.to_string().contains("correct horse") && !keys.to_string().contains("madeup"));
+    assert_eq!(w.sherd(&["key", "import", "box.pem", "--as", "locked"]).0, 2, "swapped by a program");
+    fs::write(w.root.join("my work; ö").join("locked.pem"), locked).unwrap();
+    assert_eq!(w.sherd(&["key", "import", "locked.pem"]).0, 0);
+    let ask = |name: &str, question: &str| w.sherd(&["key", "run", "--ssh", name, "--", SHERD, question]);
+    assert_eq!(ask("locked", "Enter passphrase for key 'x': ").1.trim(), "[key locked]");
+    assert_eq!(ask("locked", "me@box's password: ").0, 1);
+    assert_eq!(ask("box", "me@box's password: ").0, 1);
+}
+
+#[test]
+fn the_page_takes_a_whole_env_file() {
+    let w = World::new("page-env");
+    let mut page = Page::new(&w);
+    page.enter();
+    let note =
+        page.run(json!({"do": "import-keys", "group": "shop", "text": "API_KEY=made-up-123\nPORT=3000\n"}));
+    assert!(note.contains("Saved 2") && !note.contains("made-up"), "{note}");
+    let keys = page.ask("GET /data?keys", Value::Null);
+    assert_eq!((&keys["keys"][0]["name"], &keys["keys"][0]["places"]), (&json!("shop/API_KEY"), &json!([])));
+    let bad = page.ask("POST /do", json!({"do": "import-keys", "group": "shop", "text": "nothing"}));
+    assert!(bad["error"].is_string());
+}
+
 #[test]
 fn a_command_left_in_the_background_does_not_block() {
     let w = World::new("background");

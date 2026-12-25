@@ -165,8 +165,15 @@ pub enum Job {
     SaveKey {
         name: String,
         value: String,
+        /// Of an SSH key that has one.
+        passphrase: Option<String>,
         /// An account that pays with it from now on.
         account: Option<String>,
+    },
+    /// The lines of a .env file, as `group/NAME`.
+    ImportKeys {
+        group: String,
+        text: String,
     },
     Disallow {
         name: String,
@@ -409,9 +416,9 @@ impl Job {
                     )),
                 }
             }
-            Job::SaveKey { name, value, account } => {
+            Job::SaveKey { name, value, passphrase, account } => {
                 let place = account.as_deref().map(accounts::place_of).transpose()?;
-                let shown = keys::save(&name, &value, place.as_deref())?;
+                let shown = keys::save(&name, &value, passphrase.as_deref(), place.as_deref())?;
                 if let Some(account) = account {
                     return Job::Pays { account, how: "api-key".into(), key: Some(name) }.run();
                 }
@@ -419,6 +426,19 @@ impl Job {
                     true => format!("Saved {name}. It is too short to be hidden if a command prints it."),
                     false => format!("Saved {name}. Each project asks you once before it uses it."),
                 })
+            }
+            Job::ImportKeys { group, text } => {
+                let keys::Imported { hidden, shown, kept } = keys::import_env(&text, group.trim(), None)?;
+                let saved = hidden.len() + shown.len();
+                let left =
+                    if kept.is_empty() { String::new() } else { format!("Not saved: {}", kept.join(", ")) };
+                match saved {
+                    0 if kept.is_empty() => Err("the file has no lines like NAME=value".into()),
+                    0 => Err(left),
+                    n => {
+                        Ok(format!("Saved {n} from the file as {}/. {left}", group.trim()).trim().to_string())
+                    }
+                }
             }
             Job::Disallow { name, project } => {
                 keys::disallow(&name, &project)?;

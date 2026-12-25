@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- SSH keys can be saved like other keys: drop the file on the page Keys, or use `sherd key import ~/.ssh/id_ed25519`. `sherd key run --ssh NAME -- ssh ...` logs in with it. The file for `ssh` exists only while the command runs
+- `.env` files and files with a single key can be dropped there too, also several at once
+
 ## 0.5.2 - 2026-12-25
 
 - A message no longer waits for a background command because another effort or model was chosen before it. Claude gets the message at once, and the change follows when the command has ended
