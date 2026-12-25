@@ -87,7 +87,18 @@ fn with_message(tab: &str, event: &Value, answer: Option<Value>) -> Option<Value
     let Some(message) = ours.then(|| Command::take_message(tab)).flatten() else {
         return answer;
     };
-    let files = files_in(&message);
+    remember_files(tab, &message);
+    let mut answer =
+        answer.unwrap_or_else(|| json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}}));
+    let told = &mut answer["hookSpecificOutput"]["additionalContext"];
+    let before = told.as_str().map(|t| format!("{t}\n\n")).unwrap_or_default();
+    *told = json!(format!("{before}{WROTE}{message}"));
+    Some(answer)
+}
+
+/// Claude may read them later without asking, see `reads_given`.
+pub fn remember_files(tab: &str, message: &str) {
+    let files = files_in(message);
     if !files.is_empty() {
         record::update(tab, |r| {
             r.given.extend(files);
@@ -96,12 +107,6 @@ fn with_message(tab: &str, event: &Value, answer: Option<Value>) -> Option<Value
             true
         });
     }
-    let mut answer =
-        answer.unwrap_or_else(|| json!({"hookSpecificOutput": {"hookEventName": "PostToolUse"}}));
-    let told = &mut answer["hookSpecificOutput"]["additionalContext"];
-    let before = told.as_str().map(|t| format!("{t}\n\n")).unwrap_or_default();
-    *told = json!(format!("{before}{WROTE}{message}"));
-    Some(answer)
 }
 
 /// The files a message names as `@"path"`.

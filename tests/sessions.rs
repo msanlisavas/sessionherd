@@ -1439,7 +1439,11 @@ fn closing_a_session_closes_its_tab() {
     let mut w = World::new("page-tab");
     start_in_shell(&mut w, "a", "");
     w.ready("a", 1);
-    start_in_shell(&mut w, "b", if cfg!(windows) { "ping -n 15 127.0.0.1" } else { "sleep 15" });
+    start_in_shell(
+        &mut w,
+        "b",
+        if cfg!(windows) { "[Threading.Thread]::Sleep(900); ping -n 15 127.0.0.1" } else { "sleep 15" },
+    );
     w.ready("b", 1);
     let mut page = Page::new(&w);
     page.enter();

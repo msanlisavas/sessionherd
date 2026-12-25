@@ -32,6 +32,7 @@ mod statusline;
 mod sys;
 mod tasks;
 mod terminal;
+mod typed;
 mod ui;
 mod update;
 mod usage;
@@ -276,6 +277,7 @@ fn main() {
             hook::run();
             0
         }
+        Some((c, [tab])) if c == "type" => typed::run(tab),
         Some((c, rest)) if c == "run" => wrapper::run(rest),
         Some((c, _)) if c == "statusline" => {
             statusline::run();

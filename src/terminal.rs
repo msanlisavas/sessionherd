@@ -144,11 +144,12 @@ pub fn shells(records: &[Record]) -> Vec<Shell> {
 pub fn close_tabs(mut shells: Vec<Shell>, ready: impl Fn() -> bool + Send + 'static) {
     /// Prompts start short-lived programs of their own. What takes longer is the user's.
     const BUSY: Duration = Duration::from_secs(3);
+    /// A shell that runs a script may need a moment to start the next program in it.
+    const NEXT: Duration = Duration::from_millis(1500);
     std::thread::spawn(move || {
         let end = Instant::now() + Duration::from_secs(20);
         let mut ended: HashMap<u32, Instant> = HashMap::new();
         while !shells.is_empty() && Instant::now() < end {
-            // Also gives a shell time to go on with a script, if it was running one.
             sleep(Duration::from_millis(250));
             if !ready() {
                 continue;
@@ -164,6 +165,9 @@ pub fn close_tabs(mut shells: Vec<Shell>, ready: impl Fn() -> bool + Send + 'sta
                 let since = *ended.entry(shell.pid).or_insert_with(Instant::now);
                 if all.iter().any(|p| p.parent == shell.pid && p.name != "conhost") {
                     return since.elapsed() < BUSY;
+                }
+                if since.elapsed() < NEXT {
+                    return true;
                 }
                 sys::end_shell(shell.pid);
                 false

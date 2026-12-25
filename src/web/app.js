@@ -351,8 +351,11 @@ const limitText = s => {
   if (s.limit.handled) return left ? `Limit reached, goes on in ${left}` : 'Limit reached, goes on in a moment';
   return left ? `Limit reached, resets in ${left}` : 'Limit reached';
 };
-/** When Claude gets a message. Next to a background command it would only get it by a restart, which ends the command. */
-const whenSent = (s, text = '') => s.status === 'background' ? 'Claude gets it when the background command has ended' : !busy(s) ? 'Claude gets it in a moment' : text.startsWith('/') ? 'Sent when Claude is done' : 'Claude gets it after the step it is on';
+/** Next to a background command a message has to be typed, because a restart would end the command. That takes an
+ * empty prompt, and Windows. */
+const blocked = s => s.status === 'background' && (!state.types || s.queued && Date.now() - s.queued.created > 12000);
+/** When Claude gets a message. */
+const whenSent = (s, text = '') => blocked(s) ? state.types ? 'Claude gets it when the prompt in its terminal is empty' : 'Claude gets it when the background command has ended' : s.status === 'background' ? 'Claude gets it in a moment' : !busy(s) ? 'Claude gets it in a moment' : text.startsWith('/') ? 'Sent when Claude is done' : 'Claude gets it after the step it is on';
 const statusText = s => ({
   needs: s.limit ? limitText(s) : s.asks?.length ? (s.asks[0].tool === 'AskUserQuestion' ? 'Asks you something' : 'Needs your approval') : s.waiting ? 'Waiting for your answer' : s.asking ? 'Asks you something' : 'Stopped with an error',
   busy: s.status === 'background' ? 'A command runs in the background' : 'Working',
