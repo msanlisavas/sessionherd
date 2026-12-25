@@ -178,6 +178,9 @@ pub fn run(only_check: bool) -> i32 {
         Ok(Some(new)) => {
             println!("Updated from {HERE} to {new}. What is new: {RELEASES}/tag/v{new}");
             println!("Open sessions keep running, and use it once they are closed and reopened.");
+            if crate::remote::is_shared() {
+                println!("The page for other computers still runs {HERE}. To renew it: sherd share");
+            }
         }
         Err(e) => {
             eprintln!("sherd: {e}");

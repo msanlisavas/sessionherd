@@ -323,7 +323,7 @@ It shows an address and a key. On the other one:
 sherd connect 192.168.1.10
 ```
 
-It asks for the key and opens the page. Commands, files and terminals are those of the first computer.
+It asks for the key and opens the page. You can close the terminal then; the connection ends with the page. Commands, files and terminals are those of the first computer.
 
 - **Without the key nothing opens.** sherd makes it from 160 random bits. It is never sent: both sides prove that they have it, and everything between them is encrypted (Noise protocol, NNpsk0)
 - **Only from the same network.** Computers outside your own private network are refused before they can try a key. On Windows, sherd asks once for a firewall rule that allows the local network only
