@@ -4,7 +4,7 @@ Thanks for helping. For anything larger than a small fix, please open an issue f
 
 ## Build and test
 
-You need [Rust](https://rustup.rs) 1.85 or newer.
+You need [Rust](https://rustup.rs) 1.87 or newer.
 
 ```
 cargo test
