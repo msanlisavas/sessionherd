@@ -933,19 +933,46 @@ function Bulk() {
 // ---- Chats ----
 
 /** The conversation, read again whenever it has grown. */
-function useChat(s) {
+/** How much of a conversation is kept: the last messages with the steps between them, and not more than so many of all.
+    The rest stays in its file and is read again when somebody wants to see it. */
+const MESSAGES = 20;
+const ITEMS = 400;
+/** Somebody who reads further up keeps everything, but gets nothing new beyond this until they are back at the end. */
+const READING = 2000;
+
+function shortened(chat) {
+  const { items } = chat;
+  let at = items.length;
+  for (let said = 0; at > 0 && said < MESSAGES && items.length - at < ITEMS;) if (['you', 'claude', 'error'].includes(items[--at].kind)) said++;
+  // One line of the file can be several of them.
+  while (at > 0 && items[at - 1].pos === items[at]?.pos) at--;
+  return at > 0 ? { ...chat, items: items.slice(at), from: items[at].pos } : chat;
+}
+
+/** The conversation, what shows more of it, and what to call at its end. `low` says whether the person is there. */
+function useChat(s, low) {
   const key = keyOf(s);
   const [, again] = useState(0);
+  const [back, setBack] = useState(0);
+  const here = useRef();
+  useEffect(() => {
+    here.current = key;
+    return () => { here.current = null; chats.delete(key); };
+  }, [key]);
   useEffect(() => {
     let gone = false;
     const get = async () => {
       const had = chats.get(key);
+      if (!low.current && had?.items.length > READING) return;
       const part = await read(`chat=${s.tab}${had ? `&since=${had.to}` : ''}`).catch(() => null);
-      if (!part) return;
+      if (!part || here.current !== key) return;
       const old = chats.get(key);
-      if (!had || part.fresh) chats.set(key, part);
+      if (!old || part.fresh) chats.set(key, part);
       // Two answers may have been on their way at once.
       else if (old.to === had.to) chats.set(key, { ...old, items: old.items.concat(part.items), to: part.to, tokens: part.tokens || old.tokens });
+      // The other one knew less than this one.
+      else if (old.to < part.to) return get();
+      if (low.current && (!chats.get(key).more || chats.get(key).items.length > READING)) chats.set(key, shortened(chats.get(key)));
       const typed = chats.get(key).items.filter(i => i.kind === 'you').slice(-20);
       const open = (sent.get(key) || []).filter(m => !typed.some(i => i.text.includes(m.text.trim()) && Date.parse(i.at) > m.at - 5000) && Date.now() - m.at < 600000);
       if (sent.has(key)) open.length ? sent.set(key, open) : sent.delete(key);
@@ -954,13 +981,20 @@ function useChat(s) {
     };
     get();
     return () => { gone = true; };
-  }, [key, s.tab, s.size, s.at]);
+  }, [key, s.tab, s.size, s.at, back]);
   const earlier = async () => {
     const had = chats.get(key);
     const part = await read(`chat=${s.tab}&before=${had.from}`).catch(() => null);
-    if (part) { const now = chats.get(key); chats.set(key, { ...now, items: part.items.concat(now.items), from: part.from }); again(n => n + 1); }
+    const now = chats.get(key);
+    // Two clicks, or it was shortened meanwhile.
+    if (part && now?.from === had.from) { chats.set(key, { ...now, items: part.items.concat(now.items), from: part.from, more: true }); again(n => n + 1); }
   };
-  return [chats.get(key), earlier];
+  const atEnd = () => {
+    const now = chats.get(key);
+    if (now) chats.set(key, shortened({ ...now, more: false }));
+    setBack(n => n + 1);
+  };
+  return [chats.get(key), earlier, atEnd];
 }
 
 function Tool({ tool, result }) {
@@ -988,21 +1022,24 @@ function Thread({ s, chat, earlier }) {
   const results = useMemo(() => new Map((chat?.items || []).filter(i => i.kind === 'result').map(i => [i.id, i])), [chat]);
   const groups = useMemo(() => {
     const out = [];
+    let nth = 0, pos;
     for (const i of chat?.items || []) {
+      nth = i.pos === pos ? nth + 1 : 0;
+      pos = i.pos;
       if (i.kind === 'result') continue;
       if (i.kind === 'tool' && out.at(-1)?.kind === 'tools') out.at(-1).list.push(i);
-      else out.push(i.kind === 'tool' ? { kind: 'tools', list: [i] } : i);
+      else out.push(i.kind === 'tool' ? { kind: 'tools', list: [i] } : { ...i, key: `${pos} ${nth}` });
     }
     return out;
   }, [chat]);
   const queued = s.queued;
   const waiting = (sent.get(keyOf(s)) || []).filter(m => !queued?.message?.includes(m.text));
   return html`${chat?.from > 0 && html`<button type="button" class="btn btn-sm mx-auto flex" onClick=${earlier}>Show earlier messages</button>`}
-    ${groups.map((g, n) => g.kind === 'you' ? html`<${You} text=${g.text} />`
-      : g.kind === 'claude' ? html`<${Markdown} text=${g.text} />`
+    ${groups.map((g, n) => g.kind === 'you' ? html`<${You} key=${g.key} text=${g.text} />`
+      : g.kind === 'claude' ? html`<${Markdown} key=${g.key} text=${g.text} />`
       : g.kind === 'tools' ? html`<${Tools} key=${g.list[0].id} list=${g.list} results=${results} last=${n === groups.length - 1 && busy(s)} />`
-      : g.kind === 'error' ? html`<div class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${g.text}</div>`
-      : html`<div class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
+      : g.kind === 'error' ? html`<div key=${g.key} class="rounded-2xl border border-bad/40 bg-bad/5 px-4 py-3 text-sm text-bad">${g.text}</div>`
+      : html`<div key=${g.key} class="flex items-center gap-3 text-xs text-dim"><span class="flex-1 border-t border-line" />${g.text}<span class="flex-1 border-t border-line" /></div>`)}
     ${waiting.map(m => html`<${You} text=${m.text} faint about="Sending" />`)}
     ${queued?.message && html`<${You} text=${queued.message} faint about=${html`${whenSent(s, queued.message)}
       <button type="button" class="underline hover:text-ink" onClick=${() => s.old > 1 ? renew([s], 'interrupt Claude', { carryOn: false }) : run({ do: 'send', tabs: [s.tab], stop: true, now: true }, true)}>${s.status === 'background' ? 'End the command and send now' : 'Interrupt and send now'}</button>
@@ -1166,13 +1203,13 @@ function Changes({ s }) {
 
 function Chat({ s }) {
   const key = keyOf(s);
-  const [chat, earlier] = useChat(s);
+  const low = useRef(true);
+  const [chat, earlier, atEnd] = useChat(s, low);
   const [changes, setChanges] = useState(false);
   const [, typed] = useState(0);
   const text = drafts.get(key) || '';
   const write = v => { drafts.set(key, v); typed(n => n + 1); };
   const scroll = useRef();
-  const low = useRef(true);
   const height = useRef(0);
   // Stays at the end while new text arrives, unless the person has scrolled up to read.
   useLayoutEffect(() => {
@@ -1183,10 +1220,11 @@ function Chat({ s }) {
     height.current = el.scrollHeight;
   });
   useEffect(() => { low.current = true; height.current = 0; scroll.current.scrollTop = changes ? 0 : scroll.current.scrollHeight; }, [key, changes]);
+  const toEnd = () => { if (!low.current) { low.current = true; atEnd(); } };
   const go = async more => {
     if (!text.trim()) return;
     write('');
-    low.current = true;
+    toEnd();
     if (shut(s)) expect();
     if (!await send([s], text, more)) write(text);
   };
@@ -1202,7 +1240,7 @@ function Chat({ s }) {
       ${s.group !== 'outside' && html`<button type="button" aria-pressed=${String(changes)} class=${cx('btn btn-sm', changes && 'btn-main')} onClick=${() => setChanges(!changes)}>Changes</button>`}
       ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${() => reopen([s], !!s.unfinished)}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}
       ${!readOnly && html`<${Menu} up=${false} right c="icon" title="More" label=${html`<${Icon} name="more" />`} items=${moreItems(s)} />`}</header>
-    <div ref=${scroll} class="min-h-0 flex-1 overflow-y-auto" tabindex="0" aria-label="Conversation" onScroll=${e => { if (changes) return; const t = e.target; low.current = t.scrollHeight - t.scrollTop - t.clientHeight < 60; }}>
+    <div ref=${scroll} class="min-h-0 flex-1 overflow-y-auto" tabindex="0" aria-label="Conversation" onScroll=${e => { if (changes) return; const t = e.target, was = low.current; low.current = t.scrollHeight - t.scrollTop - t.clientHeight < 60; if (low.current && !was) atEnd(); }}>
       ${changes ? html`<${Changes} key=${s.tab} s=${s} />` : html`<div class="mx-auto max-w-3xl space-y-5 px-4 py-6 md:px-6">
         ${chat ? html`<${Thread} s=${s} chat=${chat} earlier=${earlier} />` : html`<p class="text-dim">Reading...</p>`}
         ${chat && !chat.items.length && !sent.get(key) && !busy(s) && html`<p class="py-16 text-center text-dim">Nothing said yet. What should Claude do in ${s.folder}?</p>`}
@@ -1214,7 +1252,7 @@ function Chat({ s }) {
         <div class="flex flex-wrap items-center gap-y-1.5">${live(s) && html`<${Settings} list=${[s]} up />`}<span class="flex-1" />
           ${busy(s) && html`<button type="button" class="btn btn-sm mr-1.5" onClick=${() => stop([s])}><${Icon} name="stop" /> Stop</button>`}
           ${live(s) && text.trim() && (busy(s) || s.tasks?.length > 0) && html`<button type="button" class="btn btn-sm mr-1.5" title="Claude starts it when it is done with the rest" onClick=${list}><${Icon} name="plus" /> Add to queue</button>`}
-          <${Mic} key=${'mic ' + key} value=${text} onInput=${write} /><${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} project=${s.project} use=${t => { low.current = true; if (shut(s)) expect(); send([s], t); }} />
+          <${Mic} key=${'mic ' + key} value=${text} onInput=${write} /><${Clip} key=${key} value=${text} onInput=${write} /><${Saved} text=${text} project=${s.project} use=${t => { toEnd(); if (shut(s)) expect(); send([s], t); }} />
           <button type="button" aria-label="Send" class="inline-flex size-9 items-center justify-center rounded-full bg-ink text-page" disabled=${!text.trim()} onClick=${() => go()}><${Icon} name="up" c="size-5" /></button></div></div>`}</div>
   </section>${!readOnly && html`<${Side} key=${key} s=${s} />`}</div>`;
 }
