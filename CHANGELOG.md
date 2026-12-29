@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.6.3 - 2026-12-29
+
+- The page no longer needs more and more memory when it stays open for days. It keeps the last 20 messages of the conversation you look at, with the steps between them. **Show earlier messages** reads the rest again, and nothing is taken away while you read further up
+- A new message could stay away from the page until the next one came, when two arrived at almost the same time
+
 ## 0.6.2 - 2026-12-25
 
 - Choose on the page Keys who may use a key: every project, or the ones you tick. When you save it or later, and for all keys of a `.env` file at once. Chosen projects no longer ask

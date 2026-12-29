@@ -209,10 +209,15 @@ pub fn read(path: &Path, want: Want) -> io::Result<Part> {
         let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         bytes.truncate(whole);
         let mut part = Part { from: start, to: start + whole as u64, fresh, ..Default::default() };
-        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let mut pos = start;
+        for line in bytes.split(|b| *b == b'\n') {
+            let known = part.items.len();
             if let Ok(entry) = serde_json::from_slice::<Value>(line) {
                 read_entry(&entry, &mut part);
             }
+            // The page forgets what is far up, and asks for it again with this.
+            part.items[known..].iter_mut().for_each(|item| item["pos"] = pos.into());
+            pos += line.len() as u64 + 1;
         }
         let enough = part.items.len() >= ENOUGH || end - from >= MOST && !part.items.is_empty();
         if since || from == 0 || enough {
@@ -315,6 +320,20 @@ mod tests {
         let text = "Look:\n<pasted_content id=\"075f\">\nline <b>\n</pasted_content id=\"075f\">\nplease";
         assert_eq!(typed(text).unwrap()["text"], "Look:\n\nline <b>\n\nplease");
         assert!(typed("<system-reminder>x</system-reminder>").is_none());
+    }
+
+    #[test]
+    fn what_was_forgotten_can_be_read_again() {
+        let path = std::env::temp_dir().join(format!("sherd-again-{}.jsonl", std::process::id()));
+        let say = |n: usize| json!({"type": "user", "message": {"content": format!("message {n} ü")}});
+        let text: String = (0..100).map(|n| format!("{}\n", say(n))).collect();
+        std::fs::write(&path, text).unwrap();
+        let all = read(&path, Want::End).unwrap().items;
+        let part = read(&path, Want::Before(all[80]["pos"].as_u64().unwrap())).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(all.len(), 100);
+        assert_eq!(all[0]["pos"], 0);
+        assert_eq!(part.items, all[..80]);
     }
 
     #[test]
