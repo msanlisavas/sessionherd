@@ -5,13 +5,14 @@ use crate::{
     closed::{self, encoded},
     flags,
     paths::{self, user_home},
+    providers,
     record::{self, Record, Status},
     wrapper,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
-    env, fs, io,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -214,7 +215,7 @@ fn find(wanted: &str) -> Result<Repo, String> {
 }
 
 /// A record for a session that does not exist yet: opening it starts one.
-pub fn new_session(repo: &Repo) -> io::Result<Record> {
+pub fn new_session(repo: &Repo, provider: Option<&str>) -> Result<Record, String> {
     let config = paths::config();
     let args: Vec<String> = config["new_session_args"]
         .as_array()
@@ -224,17 +225,24 @@ pub fn new_session(repo: &Repo) -> io::Result<Record> {
         .map(str::to_string)
         .collect();
     let parsed = flags::parse(&args);
+    let account = accounts::for_folder(&repo.path.to_string_lossy());
+    if let Some(id) = provider {
+        providers::check(id, Some(&account), &repo.path)?;
+    }
     closed::adopt(Record {
         session_id: wrapper::new_uuid(),
         cwd: repo.path.to_string_lossy().into_owned(),
-        config_dir: Some(accounts::for_folder(&repo.path.to_string_lossy())),
+        config_dir: Some(account),
+        provider: provider.map(str::to_string),
         args: parsed.replay,
-        model: parsed.model,
+        // The one in the settings is a model of Claude.
+        model: parsed.model.filter(|_| provider.is_none()),
         effort: parsed.effort,
         permission_mode: parsed.permission_mode,
         status: Status::Idle,
         ..Default::default()
     })
+    .map_err(|e| e.to_string())
 }
 
 /// The last conversation in this folder, ready to be opened.
@@ -256,13 +264,19 @@ pub fn last_session(repo: &Repo) -> Result<Record, String> {
     }
 }
 
-/// `sherd new <repo> [--last]`
-pub fn open(wanted: &str, last: bool) -> i32 {
+/// `sherd new <repo> [--last] [--with <provider>]`
+pub fn open(wanted: &str, last: bool, with: Option<&str>) -> i32 {
     let record = find(wanted).and_then(|repo| {
         if last {
             last_session(&repo)
         } else {
-            new_session(&repo).map_err(|e| e.to_string())
+            let with = with.map(providers::find).transpose()?.map(|p| p.id);
+            if let Some(id) = with {
+                if !providers::ask_for_key(id)? {
+                    return Err("nothing was started without the key".into());
+                }
+            }
+            new_session(&repo, with)
         }
     });
     match record {

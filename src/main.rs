@@ -25,6 +25,7 @@ mod notes;
 mod notify;
 mod pages;
 mod paths;
+mod providers;
 mod record;
 mod redact;
 mod remote;
@@ -59,6 +60,7 @@ Usage: sherd [command]
 
   new <repo>                   Start a session in a repository, found by part of its name, or in a folder
       --last                     go on with its last conversation instead
+      --with deepseek            let DeepSeek answer instead of Claude, paid with your own key
 
   model <model> [names]        Change the model
   effort <level> [names]       Change the effort level
@@ -149,11 +151,22 @@ fn dispatch(command: &str, args: &[String]) -> Result<i32, String> {
             Ok(bulk::restore(&a.rest, a.has("--all"), a.has("--continue")))
         }
         "new" => {
-            let mut a = Args::parse(args, &["--last"])?;
+            let mut args = args.to_vec();
+            let with = match args.iter().position(|a| a == "--with") {
+                Some(i) if i + 1 < args.len() => args.drain(i..i + 2).next_back(),
+                Some(_) => return Err("the provider is missing, for example: --with deepseek".into()),
+                None => None,
+            };
+            let mut a = Args::parse(&args, &["--last"])?;
+            if with.is_some() && a.has("--last") {
+                return Err(
+                    "a conversation stays with whoever answered it, so --with is for a new one".into()
+                );
+            }
             let repo = a.first("the repository")?;
             match a.rest.first() {
                 Some(more) => Err(format!("one repository at a time, not also {more}")),
-                None => Ok(repos::open(&repo, a.has("--last"))),
+                None => Ok(repos::open(&repo, a.has("--last"), with.as_deref())),
             }
         }
         "model" => bulk(|v| Command { model: Some(v), ..Default::default() }, "the model"),

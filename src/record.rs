@@ -58,6 +58,8 @@ pub struct Record {
     pub given: Vec<String>,
     /// `CLAUDE_CONFIG_DIR` of its account. Empty for the default, nothing in records of older versions.
     pub config_dir: Option<String>,
+    /// Who answers instead of Claude, see providers.rs.
+    pub provider: Option<String>,
     /// The conversation has at least one prompt, so `--resume` will find it.
     pub prompted: bool,
     /// Wakeups that Claude set for itself, as in /loop. They end with the process, other scheduled prompts

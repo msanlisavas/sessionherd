@@ -2193,3 +2193,134 @@ fn the_page_searches_and_shows_changes() {
     assert_eq!(found["found"][0]["session"], id, "{found}");
     assert_eq!(found["found"][0]["hit"], "error");
 }
+
+#[test]
+fn a_session_is_answered_by_another_provider_and_stays_with_it() {
+    let mut w = World::new("provider");
+    let work = w.root.join("my work; ö");
+    let of = |w: &World, fake: &str, name: &str| {
+        let all: Vec<String> = w
+            .log(fake)
+            .lines()
+            .filter_map(|l| l.strip_prefix(&format!("{name} ")).map(String::from))
+            .collect();
+        all.last().cloned().unwrap_or_default()
+    };
+    let mut page = Page::new(&w);
+    page.enter();
+    let _open = page.connect("GET /events", &page.headers(), "");
+    let new = json!({"do": "new", "folder": work, "last": false, "provider": "deepseek"});
+    assert_eq!(page.ask("GET /data?providers", Value::Null)["deepseek"], "none");
+    let refused = page.ask("POST /do", new.clone());
+    assert!(refused["error"].as_str().unwrap().contains("DEEPSEEK_API_KEY"), "{refused}");
+    let (code, text) = w.sherd(&["new", ".", "--with", "deepseek"]);
+    assert!(code != 0 && text.contains("sherd new <folder> --with deepseek"), "{text}");
+    assert_eq!(records(&w.root).len(), 0);
+
+    // A key that is saved for something else is not used without the person.
+    page.run(
+        json!({"do": "save-key", "name": "DEEPSEEK_API_KEY", "value": "made-up-key", "projects": ["*"]}),
+    );
+    assert_eq!(page.ask("GET /data?providers", Value::Null)["deepseek"], "ask");
+    assert!(page.ask("POST /do", new.clone())["error"].is_string());
+    page.run(json!({"do": "provider-key", "provider": "deepseek", "value": ""}));
+    assert_eq!(page.ask("GET /data?providers", Value::Null)["deepseek"], "ready");
+    let keys = page.ask("GET /data?keys", Value::Null).to_string();
+    assert!(keys.contains("sessions with DeepSeek") && !keys.contains("made-up-key"), "{keys}");
+
+    // An address in the settings of Claude Code would win, and get the key.
+    let settings = w.root.join("claude").join("settings.json");
+    fs::write(&settings, r#"{"env": {"ANTHROPIC_BASE_URL": "https://example.com"}}"#).unwrap();
+    assert!(page.ask("POST /do", new.clone())["error"].as_str().unwrap().contains("ANTHROPIC_BASE_URL"));
+    fs::remove_file(&settings).unwrap();
+
+    page.ask("POST /do", new);
+    let all = records(&w.root);
+    assert_eq!((all.len(), &all[0]["provider"]), (1, &json!("deepseek")));
+    let tab = all[0]["tab"].as_str().unwrap().to_string();
+    let id = all[0]["session_id"].as_str().unwrap().to_string();
+    let start = |w: &World, fake: &str, args: &[&str]| {
+        let mut c = w.command(fake, args);
+        c.env("ANTHROPIC_API_KEY", "for-claude").env("ANTHROPIC_BASE_URL", "https://gateway.example");
+        c.env_remove("ANTHROPIC_AUTH_TOKEN").env("CLAUDE_ENV_FILE", w.root.join(format!("{fake}.env")));
+        c.stdout(Stdio::null()).spawn().unwrap()
+    };
+    let child = start(&w, "a", &["resume", &tab]);
+    w.started.push(child);
+    w.ready("a", 1);
+    let route = |w: &World, fake: &str| {
+        ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "key", "ANTHROPIC_MODEL"].map(|n| of(w, fake, n))
+    };
+    let deepseek = ["https://api.deepseek.com/anthropic", "made-up-key", "none", "deepseek-flash[1m]"];
+    assert_eq!(route(&w, "a"), deepseek);
+    // What the session runs gets neither the key nor the address, but what was there for Claude.
+    let handed = fs::read_to_string(w.root.join("a.env")).unwrap();
+    for line in [
+        "export ANTHROPIC_BASE_URL=\"$SESSIONHERD_KEPT_ANTHROPIC_BASE_URL\"",
+        "export ANTHROPIC_API_KEY=\"$SESSIONHERD_KEPT_ANTHROPIC_API_KEY\"",
+        "unset ANTHROPIC_AUTH_TOKEN",
+        "unset ANTHROPIC_MODEL",
+    ] {
+        assert!(handed.lines().any(|l| l == line), "{line} in {handed}");
+    }
+    assert!(!handed.contains("made-up-key") && !handed.contains("deepseek"), "{handed}");
+
+    // A claude that inherits all of it goes to Claude again, with the credential that was kept.
+    let mut c = w.command("nested", &["run", "-p", "x", "--session-id", "s", "--", "x"]);
+    for (name, value) in [
+        ("SESSIONHERD_PROVIDER", "deepseek"),
+        ("ANTHROPIC_BASE_URL", deepseek[0]),
+        ("ANTHROPIC_AUTH_TOKEN", deepseek[1]),
+        ("ANTHROPIC_MODEL", deepseek[3]),
+        ("SESSIONHERD_KEPT_ANTHROPIC_API_KEY", "for-claude"),
+    ] {
+        c.env(name, value);
+    }
+    c.env_remove("ANTHROPIC_API_KEY");
+    w.started.push(c.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    w.ready("nested", 1);
+    assert_eq!(route(&w, "nested"), ["none", "none", "for-claude", "none"]);
+    w.order("nested", "exit");
+
+    // A model of Claude is not for it, and neither is an account.
+    w.tell("a", "prompt fix it");
+    w.tell("a", "stop Fixed.");
+    assert!(w.sherd(&["model", "opus", "--yes"]).1.contains("not theirs"));
+    let (_, list) = w.sherd(&["status"]);
+    assert!(list.contains("DeepSeek: "), "{list}");
+    assert_eq!(w.sherd(&["model", "deepseek-v4-pro[1m]", "--yes"]).0, 0);
+    w.ready("a", 2);
+    assert!(has(&w.launches("a")[1], ["--model", "deepseek-v4-pro[1m]"]));
+    assert_eq!(route(&w, "a"), deepseek);
+
+    // Closed and opened again from its conversation alone, it is still there.
+    w.tell("a", "prompt more");
+    w.power_cut();
+    fs::remove_dir_all(w.root.join("state").join("tabs")).unwrap();
+    let said = |kind: &str, model: &str| {
+        json!({"type": kind, "cwd": work, "sessionId": id, "customTitle": "Shop",
+        "message": {"role": kind, "model": model, "content": "hi"}})
+    };
+    conversation(&w, &id, &[said("user", ""), said("assistant", "deepseek-v4-pro")]);
+    let child = start(&w, "again", &["run", "--resume", &id]);
+    w.started.push(child);
+    w.ready("again", 1);
+    assert_eq!(route(&w, "again")[..2], deepseek[..2]);
+    w.power_cut();
+    fs::remove_dir_all(w.root.join("state").join("tabs")).unwrap();
+    let state = w.sherd(&["new", ".", "--last"]);
+    let again = records(&w.root);
+    assert_eq!(again.len(), 1, "{state:?}");
+    assert_eq!(
+        (&again[0]["provider"], &again[0]["model"]),
+        (&json!("deepseek"), &json!("deepseek-v4-pro[1m]"))
+    );
+
+    // Without the key it does not start at all. Claude must not go on with it instead.
+    page.run(json!({"do": "remove-key", "name": "DEEPSEEK_API_KEY"}));
+    let tab = again[0]["tab"].as_str().unwrap();
+    let out = w.command("none", &["resume", tab]).output().unwrap();
+    assert!(!out.status.success() && w.log("none").is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("DEEPSEEK_API_KEY"));
+    assert_eq!(records(&w.root).len(), 1, "it can still be opened later");
+}

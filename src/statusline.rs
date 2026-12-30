@@ -3,6 +3,7 @@
 use crate::{
     accounts, bulk, deputy,
     paths::{self, clean, now_ms, short},
+    providers,
     record::{self, Status},
     wrapper::Command as Queued,
 };
@@ -292,7 +293,9 @@ fn session_line(v: &Value, git: Option<&Git>, home: &str) -> Vec<Part> {
     if !place.is_empty() {
         parts.push(Part::new(6, DIM, end_of_path(&place)));
     }
-    if let Some(cost) = number(v, "/cost/total_cost_usd").filter(|c| *c >= 0.005) {
+    // Claude Code counts with the prices of Claude.
+    let cost = number(v, "/cost/total_cost_usd").filter(|_| providers::inside().is_none());
+    if let Some(cost) = cost.filter(|c| *c >= 0.005) {
         parts.push(Part::new(7, DIM, format!("${cost:.2}")));
     }
     parts
@@ -315,7 +318,7 @@ struct Herd {
     waiting: Vec<String>,
     cut: usize,
     away: bool,
-    /// Whose limits these are, if not of the default account.
+    /// Who answers or whose limits these are, if not the default account.
     account: Option<String>,
     /// A change for this session that waits until it is idle.
     queued: bool,
@@ -325,7 +328,10 @@ fn herd(own: &str) -> Herd {
     let managed = bulk::managed();
     let mut h = Herd {
         away: deputy::active(),
-        account: accounts::current_name(),
+        account: match providers::inside() {
+            Some(p) => Some(p.name.into()),
+            None => accounts::current_name().map(|name| format!("account {name}")),
+        },
         cut: record::cut().iter().filter(|r| r.unfinished()).count(),
         queued: managed.iter().any(|r| r.session_id == own && Queued::pending(&r.tab).is_some()),
         ..Default::default()
@@ -366,7 +372,7 @@ fn herd_line(v: &Value, h: &Herd, now: u64) -> Vec<Part> {
         parts.push(Part::new(2, CYAN, "away mode"));
     }
     if let Some(name) = &h.account {
-        parts.push(Part::new(3, CYAN, format!("account {name}")));
+        parts.push(Part::new(3, CYAN, name.clone()));
     }
     parts.extend(limit(v, "five_hour", "5h", 3, now));
     parts.extend(limit(v, "seven_day", "7d", 5, now));

@@ -6,6 +6,7 @@ use crate::{
     hook::TAB_VAR,
     limits, notify, paths,
     paths::now_ms,
+    providers,
     record::{self, Record, Status},
     sys, tasks, terminal, typed,
 };
@@ -305,7 +306,11 @@ fn claim(r: &mut Record) {
 fn pass_through(claude: &Program, args: &[String]) -> i32 {
     let mut command = claude.command(args);
     let here = env::current_dir().unwrap_or_default();
-    accounts::apply(&mut command, Some(&accounts::for_folder(&here.to_string_lossy())));
+    let account = accounts::for_folder(&here.to_string_lossy());
+    if let Err(problem) = providers::apply(&mut command, None, Some(&account), &here) {
+        eprintln!("sherd: {problem}");
+        return 1;
+    }
     command.env_remove(TAB_VAR);
     #[cfg(unix)]
     {
@@ -413,6 +418,10 @@ pub fn run(args: &[String]) -> i32 {
         model: parsed.model,
         effort: parsed.effort,
         permission_mode: parsed.permission_mode,
+        provider: match &parsed.session {
+            Session::Known(id) => providers::of_session(id),
+            _ => None,
+        },
         prompted: matches!(parsed.session, Session::Known(_))
             && !args.iter().any(|a| a.starts_with("--session-id")),
         ..Default::default()
@@ -497,7 +506,10 @@ fn spawn(
 ) -> std::io::Result<(Child, sys::Tree)> {
     let mut command = claude.command(args);
     let record = record::load(tab).unwrap_or_default();
-    accounts::apply(&mut command, record.config_dir.as_deref());
+    // A session of a provider without its key does not start: Claude must not answer instead.
+    let folder = env::current_dir().unwrap_or_default();
+    providers::apply(&mut command, record.provider.as_deref(), record.config_dir.as_deref(), &folder)
+        .map_err(std::io::Error::other)?;
     if accounts::was_moved(&record.session_id) {
         // Claude Code would ask whether this account may read the conversation. The user has said so.
         command.env("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1");

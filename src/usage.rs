@@ -1,6 +1,6 @@
 //! `sherd usage`: which sessions used the limit. Claude Code writes the tokens of every answer into its
 //! conversations; `/usage` adds them up by skill and plugin, but not by session.
-use crate::{accounts, closed, paths, record};
+use crate::{accounts, closed, paths, providers, record};
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -309,11 +309,27 @@ pub struct Share {
 pub fn overview(hours: u64) -> Vec<Shares> {
     let since = paths::now_ms().saturating_sub(hours * HOUR);
     let open: Vec<String> = record::running().into_iter().map(|r| r.session_id).collect();
-    let one = |dir: PathBuf| {
-        let shares = shares(&collect(&dir, since), &open)?;
-        Some(Shares { account: accounts::title_of(&dir), ..shares })
-    };
-    accounts::dirs().into_iter().filter_map(one).collect()
+    let mut others: HashMap<&'static str, HashMap<PathBuf, Session>> = HashMap::new();
+    let mut out = Vec::new();
+    for dir in accounts::dirs() {
+        let mut own = HashMap::new();
+        for (path, session) in collect(&dir, since) {
+            // What a provider answered took nothing from the limit of the account.
+            let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            match providers::name_of(providers::of_session(&id).as_deref()) {
+                Some(name) => others.entry(name).or_default().insert(path, session),
+                None => own.insert(path, session),
+            };
+        }
+        out.extend(shares(&own, &open).map(|s| Shares { account: accounts::title_of(&dir), ..s }));
+    }
+    let mut others: Vec<_> = others.into_iter().collect();
+    others.sort_by_key(|(name, _)| *name);
+    for (name, sessions) in others {
+        let account = format!("{name}, not part of a Claude limit");
+        out.extend(shares(&sessions, &open).map(|s| Shares { account, ..s }));
+    }
+    out
 }
 
 /// Nothing if nothing was used.

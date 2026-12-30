@@ -1,6 +1,6 @@
 //! `sherd key`: commands get keys that Claude asks for by name and does not see.
 use crate::{
-    bulk, paths,
+    bulk, paths, providers,
     redact::{self, Redactor},
     sshkey::{self, KeyFile},
     sys, terminal,
@@ -143,6 +143,9 @@ pub fn place_name(place: &str) -> String {
         return "every project".into();
     }
     match place.strip_prefix(ACCOUNT) {
+        Some(_) if providers::at(place).is_some() => {
+            providers::at(place).map_or(String::new(), |p| format!("sessions with {}", p.name))
+        }
         Some(account) => format!("account {}", paths::clean(account)),
         None => paths::clean(&paths::with_tilde(place)),
     }
@@ -735,7 +738,10 @@ fn ask(names: Vec<String>, project: String, command: &str, replace: bool) -> Res
             eprintln!(
                 "sherd: no window could be opened. The person has to run this in a terminal of their own:"
             );
-            eprintln!("  sherd account pays {account} api-key {list}");
+            match providers::at(&project) {
+                Some(p) => eprintln!("  sherd new <folder> --with {}", p.id),
+                None => eprintln!("  sherd account pays {account} api-key {list}"),
+            }
             return Ok(3);
         }
         eprintln!("sherd: no window could be opened. The person has to run this in a terminal of their own,");
@@ -820,6 +826,7 @@ fn say(text: &str) {
 fn intro(title: &str, name: &str, project: &str, command: &str) {
     let mut text = format!("\n  {title}\n\n      {}\n\n", paths::clean(name));
     text += &match project.strip_prefix(ACCOUNT) {
+        Some(_) if providers::at(project).is_some() => format!("  For   {}\n", place_name(project)),
         Some(account) => format!("  To pay for the Claude account   {}\n", paths::clean(account)),
         None => format!("  Project   {}\n", paths::clean(&paths::with_tilde(project))),
     };
@@ -831,8 +838,11 @@ fn intro(title: &str, name: &str, project: &str, command: &str) {
 
 fn ask_allow(name: &str, project: &str, command: &str) -> bool {
     let account = project.starts_with(ACCOUNT);
-    let who = if account { "account" } else { "project" };
-    intro(&format!("May this {who} use a key you saved?"), name, project, command);
+    let who = match providers::at(project) {
+        Some(p) => format!("sessions with {}", p.name),
+        None => format!("this {}", if account { "account" } else { "project" }),
+    };
+    intro(&format!("May {who} use a key you saved?"), name, project, command);
     say(if account {
         "  Its sessions then pay with this key."
     } else {

@@ -4,6 +4,7 @@ use crate::{
     closed::{self, Closed},
     groups, limits, paths,
     paths::short,
+    providers,
     record::{self, Record, Status},
     terminal,
     wrapper::Command,
@@ -68,9 +69,10 @@ pub fn row(r: &Record, label: &str) -> String {
     format!("{} {:<18} {:<34} {}", mark(r), short(&r.folder(), 18), short(&titled(r), 34), short(label, 70))
 }
 
-/// The title, after the name of its account if that is not the default one.
+/// The title, after the name of its provider, or of its account if that is not the default one.
 pub fn titled(r: &Record) -> String {
-    match accounts::name_of(r.config_dir.as_deref()) {
+    let provider = providers::name_of(r.provider.as_deref()).map(str::to_string);
+    match provider.or_else(|| accounts::name_of(r.config_dir.as_deref())) {
         Some(name) => format!("{name}: {}", r.title()),
         None => r.title(),
     }
@@ -137,6 +139,11 @@ pub fn plan(r: &Record, command: &Command) -> Option<&'static str> {
     })
 }
 
+/// A model of Claude is nothing for a session that a provider answers, nor the other way round.
+fn takes(r: &Record, command: &Command) -> bool {
+    command.model.as_ref().is_none_or(|m| providers::has_model(r.provider.as_deref(), m))
+}
+
 /// The tab of the one session with that name, open or not.
 pub fn find_one(wanted: &str) -> Result<String, String> {
     let mut all = record::running();
@@ -154,6 +161,10 @@ pub fn find_one(wanted: &str) -> Result<String, String> {
 pub fn too_old(targets: &[Record], command: &Command) -> Option<String> {
     let old = targets.iter().filter(|r| r.wrapper_version.is_empty()).count();
     let new = command.mode.is_some() || command.stop;
+    let other = targets.iter().find_map(|r| providers::name_of(r.provider.as_deref()));
+    if let Some(name) = other.filter(|_| command.account.is_some()) {
+        return Some(format!("sessions with {name} cannot go to a Claude account"));
+    }
     if command.account.is_some() && targets.iter().any(|r| !r.runs_since(0, 4)) {
         return Some("sessions that began with an older sherd cannot move to another account. Close and reopen them once, then this works".into());
     }
@@ -217,8 +228,12 @@ pub fn renew(all: Vec<Record>, carry_on: bool, mode: Option<String>) -> Result<S
 
 /// Gives open sessions a command and says in one line what comes of it.
 pub fn send_to(targets: &[Record], command: &Command) -> String {
-    let (mut now, mut later, mut asking, mut failed) = (0, 0, 0, 0);
+    let (mut now, mut later, mut asking, mut failed, mut other) = (0, 0, 0, 0, 0);
     for r in targets {
+        if !takes(r, command) {
+            other += 1;
+            continue;
+        }
         match plan(r, command) {
             None => asking += 1,
             Some(_) if command.clone().send(&r.tab).is_err() => failed += 1,
@@ -237,6 +252,7 @@ pub fn send_to(targets: &[Record], command: &Command) -> String {
         (later, if told { "will get it while working" } else { "will follow once idle" }),
         (asking, "skipped, waiting for your answer"),
         (failed, "could not be reached"),
+        (other, "skipped, this model is not theirs"),
     ];
     let parts: Vec<String> =
         parts.iter().filter(|p| p.0 > 0).map(|(n, what)| format!("{n} {what}")).collect();
@@ -281,6 +297,10 @@ pub fn send(names: &[String], command: Command, yes: bool) -> i32 {
     if let Some(error) = too_old(&targets, &command) {
         eprintln!("sherd: {error}");
         return 1;
+    }
+    let (targets, other): (Vec<_>, Vec<_>) = targets.into_iter().partition(|r| takes(r, &command));
+    for r in &other {
+        println!("  {}", row(r, "this model is not theirs, skipped"));
     }
     for r in &targets {
         println!("  {}", row(r, plan(r, &command).unwrap_or("waiting for your answer, skipped")));

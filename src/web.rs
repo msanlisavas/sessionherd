@@ -6,7 +6,7 @@ use crate::{
     chat::{self, Want},
     claude, deputy, diff, files, find, groups, install,
     jobs::Job,
-    keep, keys, limits, notes, paths,
+    keep, keys, limits, notes, paths, providers,
     record::{self, Record, Status},
     repos, statusline, sys, tasks, terminal, typed,
     ui::{App, Kind, Row},
@@ -416,7 +416,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
         let doing = known.last.clone().filter(|_| r.status == Status::Working && live);
         json!({
             "tab": r.tab, "session": r.session_id, "group": group, "folder": r.folder(), "place": paths::with_tilde(&r.cwd),
-            "title": r.title(), "name": r.name, "project": notes::project(&r.cwd), "account": accounts::name_of(r.config_dir.as_deref()),
+            "title": r.title(), "name": r.name, "project": notes::project(&r.cwd), "account": accounts::name_of(r.config_dir.as_deref()), "provider": r.provider,
             "text": text, "status": r.status, "at": r.status_at,
             "model": model, "effort": effort, "mode": mode_of(r),
             "waiting": r.status == Status::Waiting, "asking": r.asking, "asks": asks,
@@ -450,7 +450,7 @@ fn state(app: &App, glances: &mut Glances) -> Value {
     json!({
         "sessions": sessions, "away": app.away, "expiring": app.expiring, "setUp": !app.not_set_up,
         "models": Kind::Model.options(), "efforts": Kind::Effort.options(), "limits": statusline::limits(),
-        "accounts": accounts::names(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(), "voice": paths::config()["voice"],
+        "accounts": accounts::names(), "providers": providers::shown(), "atLimit": limits::shown(), "messages": groups::messages(), "notes": notes::all(), "voice": paths::config()["voice"],
         "version": update::HERE, "types": cfg!(windows), "update": update::available(),
     })
 }
@@ -494,6 +494,7 @@ fn data(what: &str) -> Option<Value> {
         "accounts" => {
             json!({"accounts": accounts::overview(), "overriding": accounts::undecided(), "keys": crate::vault::names()})
         }
+        "providers" => providers::keys(),
         "keys" => {
             let of = |k: keys::Overview| {
                 let places: Vec<Value> =
