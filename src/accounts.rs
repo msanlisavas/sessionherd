@@ -1,7 +1,7 @@
 //! Several Claude accounts side by side. Claude Code keeps an account, its settings and its conversations
 //! in one folder, chosen with `CLAUDE_CONFIG_DIR`. sherd picks the folder that belongs to the project.
 use crate::{
-    bulk, claude, hook, install, keys, limits, paths,
+    bulk, claude, hook, install, keys, limits, paths, providers,
     record::{self, Record},
     repos::{key, tidy},
     wrapper,
@@ -137,13 +137,14 @@ pub fn of_transcript(path: &Path) -> String {
 }
 
 /// Gives a program the account of a session. Records of older versions have none, and nothing is changed.
-pub fn apply(command: &mut Command, config_dir: Option<&str>) {
+/// With `other`, somebody else answers and none of the credentials for Claude may get there.
+pub fn apply(command: &mut Command, config_dir: Option<&str>, other: bool) {
     match config_dir {
         None => {}
         Some("") => drop(command.env_remove(VAR)),
         Some(dir) => drop(command.env(VAR, dir)),
     }
-    choose_credential(command, config_dir);
+    choose_credential(command, config_dir, other);
 }
 
 /// Do both sessions belong to one account? Records of older versions tell it by their conversation.
@@ -160,6 +161,11 @@ const API_KEY: &str = "ANTHROPIC_API_KEY";
 const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", API_KEY, "CLAUDE_CODE_OAUTH_TOKEN"];
 /// Before the name of a credential that a session has, but that Claude Code itself must not use.
 const KEPT: &str = "SESSIONHERD_KEPT_";
+
+pub fn kept(name: &str) -> String {
+    format!("{KEPT}{name}")
+}
+
 /// Set when the API key is the saved one of the account.
 const ACCOUNT_KEY: &str = "SESSIONHERD_ACCOUNT_KEY";
 
@@ -196,19 +202,21 @@ fn place(account: &str) -> String {
     format!("{}{account}", keys::ACCOUNT)
 }
 
-fn choose_credential(command: &mut Command, config_dir: Option<&str>) {
+fn choose_credential(command: &mut Command, config_dir: Option<&str>, other: bool) {
     let current = variable(VAR).unwrap_or_default();
     let dir = config_dir.unwrap_or(&current);
     let config = paths::config();
     let pays = pays(&config, dir);
     let login = pays == Some(Pays::Subscription);
-    let saved = saved_key(&config, dir).filter(|_| pays == Some(Pays::ApiKey));
+    let saved = saved_key(&config, dir).filter(|_| pays == Some(Pays::ApiKey) && !other);
+    let from_provider = providers::inside().is_some();
     let from_account = variable(ACCOUNT_KEY).is_some();
     command.env_remove(ACCOUNT_KEY);
     for name in CREDENTIALS {
-        let kept = format!("{KEPT}{name}");
-        // The key of the account that this program runs in is for that account alone.
-        let own = variable(name).filter(|_| !(from_account && name == API_KEY));
+        let kept = kept(name);
+        // The key of the account or the provider that this program runs in is for that one alone.
+        let foreign = from_account && name == API_KEY || from_provider && name == providers::TOKEN;
+        let own = variable(name).filter(|_| !foreign);
         // A session of a subscription may start one that pays with the key.
         let Some(value) = own.or_else(|| variable(&kept)) else {
             command.env_remove(name);
@@ -216,7 +224,7 @@ fn choose_credential(command: &mut Command, config_dir: Option<&str>) {
         };
         // On a computer without a browser this token is the login of the default account.
         let is_login = dir.is_empty() && name == "CLAUDE_CODE_OAUTH_TOKEN";
-        if saved.is_some() || login && !is_login {
+        if other || saved.is_some() || login && !is_login {
             command.env_remove(name).env(kept, value);
         } else {
             command.env(name, value).env_remove(kept);
@@ -245,6 +253,7 @@ pub fn hand_to_commands() {
         .filter(|name| variable(&format!("{KEPT}{name}")).is_some())
         .map(|name| format!("export {name}=\"${KEPT}{name}\"\n"))
         .chain(unset)
+        .chain(providers::lines_for_commands())
         .filter(|line| !before.contains(line.as_str()))
         .collect();
     if !lines.is_empty() {
@@ -335,6 +344,9 @@ pub fn can_stand_in(name: &str) -> Result<(), String> {
 /// its copy.
 pub fn carry(tab: &str, to: &str) -> Result<(), String> {
     let r = record::load(tab).ok_or("the session is gone")?;
+    if let Some(name) = providers::name_of(r.provider.as_deref()) {
+        return Err(format!("{name} answers it, not a Claude account"));
+    }
     let dir = dir_of(to)?;
     let is_default = key(&dir) == key(&default_dir());
     let from = r.config_dir.clone().unwrap_or_else(|| of_transcript(Path::new(&r.transcript)));
@@ -788,7 +800,7 @@ fn login(account: &Account) -> Result<i32, String> {
         account.name
     );
     let mut command = claude.command(&["auth".into(), "login".into()]);
-    apply(&mut command, Some(&text(&account.dir)));
+    providers::apply(&mut command, None, Some(&text(&account.dir)), &account.dir)?;
     let status = command.status().map_err(|e| e.to_string())?;
     Ok(status.code().unwrap_or(1))
 }

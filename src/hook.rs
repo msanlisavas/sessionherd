@@ -2,6 +2,7 @@
 use crate::{
     accounts, asks, claude, deputy, edits, groups, limits, names,
     paths::{now_ms, tail},
+    providers,
     record::{self, Record, Status},
     wrapper::Command,
 };
@@ -53,6 +54,8 @@ pub fn run() {
     let limit = (event["hook_event_name"] == "StopFailure" && event["error"] == "rate_limit")
         .then(|| record::load(&tab).filter(|r| event["session_id"] == r.session_id.as_str()))
         .flatten()
+        // Only Claude has limits that reset or another account to go on with.
+        .filter(|r| r.provider.is_none())
         .and_then(|r| limits::just_reached(&r));
     let (mut ours, mut slept) = (false, false);
     let Some(record) = record::update(&tab, |r| {
@@ -66,6 +69,9 @@ pub fn run() {
     }) else {
         return;
     };
+    if event["hook_event_name"] == "SessionStart" {
+        providers::remember(&record.session_id);
+    }
     if slept {
         let told = json!({"hookEventName": "SessionStart", "additionalContext": NO_WAKEUP});
         println!("{}", json!({"hookSpecificOutput": told}));

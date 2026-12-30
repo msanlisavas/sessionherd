@@ -218,6 +218,25 @@ An account you add pays with its subscription unless you say `--api-key`. With a
 
 The [deputy](#the-deputy) reads and answers only sessions of the account it runs in: the one of the folder where you type `sherd away`.
 
+## A session with DeepSeek
+
+Claude Code stays the program, but DeepSeek answers. Choose it on the page under **New session**, or in a terminal:
+
+```
+sherd new shop --with deepseek
+```
+
+The first time sherd asks for your [DeepSeek API key](https://platform.deepseek.com/api_keys) and keeps it encrypted like your other [keys](#keys). DeepSeek is paid by use, from the balance you have there. All other sessions go on with Claude.
+
+- **Your code and the conversation of that session go to DeepSeek.** Nothing changes to it by itself: only sessions that you start with it use it.
+- The session stays with DeepSeek when it is restarted, restored or reopened. Without the key it does not start, rather than go on with Claude.
+- It begins with `deepseek-flash`. `deepseek-v4-pro` is in the menu for the model. Changing all sessions to a model of Claude leaves it out, and the other way round.
+- Your login for Claude is not sent to DeepSeek. Bash commands that the session runs, such as `claude -p`, use Claude as usual and do not get the key. PowerShell commands and MCP servers can see it.
+- It has no usage limit, cannot move to a Claude account, and `sherd usage` lists it apart.
+- `claude --continue` does not know who answered. Use `sherd new <repo> --last`, the page, or `claude --resume <id>`.
+
+Anthropic does not support other models in Claude Code, DeepSeek [does](https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/). An update of Claude Code could break it.
+
 ## Two sessions, one file
 
 When a session changes a file that another open session changed within the last hour, sherd tells you once, and tells Claude to check that nothing was undone. It sees edits made with Claude's edit tools, not those made by shell commands. Sessions in separate [worktrees](https://code.claude.com/docs/en/worktrees) do not get in each other's way in the first place.

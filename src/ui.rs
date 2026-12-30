@@ -476,7 +476,7 @@ impl App {
             KeyCode::Enter | KeyCode::Tab => {
                 if let Some(repo) = repos::search(&self.repos, &text).get(at) {
                     let record = if code == KeyCode::Enter {
-                        repos::new_session(repo).map_err(|e| e.to_string())
+                        repos::new_session(repo, None)
                     } else {
                         repos::last_session(repo)
                     };

@@ -2,6 +2,10 @@
 
 This project follows [Semantic Versioning](https://semver.org).
 
+## 0.7.0 - 2026-12-30
+
+- A session can be answered by DeepSeek instead of Claude, side by side with your other sessions. Choose it on the page when you start one, or use `sherd new <repo> --with deepseek`. It needs an API key of DeepSeek, which sherd keeps encrypted. The session stays with DeepSeek when it is restarted, restored or reopened, and never changes to Claude or back by itself
+
 ## 0.6.3 - 2026-12-29
 
 - The page no longer needs more and more memory when it stays open for days. It keeps the last 20 messages of the conversation you look at, with the steps between them. **Show earlier messages** reads the rest again, and nothing is taken away while you read further up

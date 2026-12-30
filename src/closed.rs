@@ -1,7 +1,7 @@
 //! Conversations that are not open anywhere, whether or not they ever ran through sherd. Claude Code
 //! keeps each one in `~/.claude/projects/<folder>/<session>.jsonl`.
 use crate::{
-    accounts, claude, flags, keep, paths,
+    accounts, claude, flags, keep, paths, providers,
     record::{self, Record},
     tasks, wrapper,
 };
@@ -173,6 +173,11 @@ fn read(path: &Path, at: SystemTime) -> Option<Record> {
         .filter_map(|e| e["message"]["model"].as_str())
         .find(|m| !m.starts_with('<'))
         .map(str::to_string);
+    let provider = providers::of_session(&session_id);
+    let model = match &provider {
+        Some(id) => providers::model(id, model),
+        None => model,
+    };
     let at = paths::ms(at);
     Some(Record {
         tab: session_id.clone(),
@@ -188,6 +193,7 @@ fn read(path: &Path, at: SystemTime) -> Option<Record> {
         model,
         transcript: path.to_string_lossy().into_owned(),
         config_dir: Some(accounts::of_transcript(path)),
+        provider,
         prompted: true,
         status_at: at,
         updated: at,

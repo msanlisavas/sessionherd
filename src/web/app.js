@@ -407,8 +407,15 @@ function Menu({ label, title, items, c = 'pick', up = true, right }) {
 }
 
 const same = (list, field) => list.length && list.every(s => s[field] === list[0][field]) ? list[0][field] : null;
+const providers = () => state.providers || [];
+/** Who answers a session instead of Claude. */
+const providerOf = s => providers().find(p => p.id === s?.provider);
+/** After the folder of a session: who answers, or the account. */
+const whose = s => providerOf(s)?.name || (s.account && `account ${s.account}`);
+
 /** claude-opus-5-6 is Opus 5.6. */
 function shortModel(m) {
+  m = m?.replace(/\[.*/, '');
   const [, name, big, small] = m?.match(/([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)/) || [];
   return name ? `${name} ${big}${small ? `.${small}` : ''}` : m?.replace(/^claude-/, '') || 'Model';
 }
@@ -418,12 +425,14 @@ function Settings({ list, up, use }) {
   const pick = use || ((field, value) => change(list, field, value));
   const [mode, model, effort] = ['mode', 'model', 'effort'].map(f => same(list, f));
   const other = () => prompt('Which model?', 'Name of the model', 'Use it', v => pick('model', v));
+  // Of different ones, only those that Claude answers change.
+  const models = providerOf({ provider: same(list, 'provider') })?.models || state.models;
   const arrow = html`<${Icon} name="down" c="size-3.5 opacity-60" />`;
   return html`
     <${Menu} up=${up} title="Permission mode" c=${cx('pick', mode === 'auto' && 'text-busy', mode === 'bypassPermissions' && 'text-bad')} label=${html`<span class="truncate">${modeName(mode)}</span>${arrow}`}
       items=${Object.entries(MODES).map(([id, [name, about]]) => ({ name, about, on: mode === id, run: () => pick('mode', id) }))} />
     <${Menu} up=${up} title="Model" label=${html`<span class="truncate capitalize">${shortModel(model)}</span>${arrow}`}
-      items=${state.models.map(m => m === 'other...' ? { name: 'Another model...', run: other } : { name: m[0].toUpperCase() + m.slice(1), on: !!model?.includes(m), run: () => pick('model', m) })} />
+      items=${models.map(m => m === 'other...' ? { name: 'Another model...', run: other } : { name: m[0].toUpperCase() + shortModel(m).slice(1), on: !!model?.includes(shortModel(m)), run: () => pick('model', m) })} />
     <${Menu} up=${up} title="Effort" label=${html`<span class="truncate capitalize">${effort || 'Effort'}</span>${arrow}`}
       items=${state.efforts.map(e => ({ name: e[0].toUpperCase() + e.slice(1), on: effort === e, run: () => pick('effort', e) }))} />`;
 }
@@ -788,7 +797,7 @@ function headline() {
 
 const matches = s => {
   const words = ui.find.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = `${s.folder} ${s.title} ${s.place} ${s.account || ''} ${s.team || ''}`.toLowerCase();
+  const text = `${s.folder} ${s.title} ${s.place} ${s.account || ''} ${providerOf(s)?.name || ''} ${s.team || ''}`.toLowerCase();
   return words.every(w => text.includes(w));
 };
 
@@ -805,7 +814,7 @@ const moreItems = s => [
   s.project && { name: 'Notes of the project', about: s.project.name, run: () => set({ page: 'notes', project: s.project }) },
   live(s) && !s.waiting && { name: 'Restart', about: 'Same conversation, newest Claude Code', run: () => run({ do: 'send', tabs: [s.tab], now: true }) },
   s.old > 0 && !s.waiting && { name: 'Reopen with the new sherd', about: 'Same conversation, in a new tab', run: () => renew([s]) },
-  live(s) && !s.waiting && state.accounts.length > 0 && { name: 'Move to another account...', run: () => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Which account goes on with this?</h2>
+  live(s) && !s.waiting && !s.provider && state.accounts.length > 0 && { name: 'Move to another account...', run: () => set({ dialog: { body: ({ end }) => html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">Which account goes on with this?</h2>
     <div class="space-y-1.5">${state.accounts.filter(a => a !== (s.account || 'default')).map(a => html`<button type="button" class="block w-full rounded-xl border border-line px-3 py-2 text-left hover:border-ink" onClick=${() => moveTo([s], a)}>${a}</button>`)}</div>
     <div class="flex justify-end"><button type="button" class="btn" onClick=${end}>Cancel</button></div></div>` } }) },
   s.session && { name: s.team ? `Group: ${s.team}` : 'Put in a group...', run: () => group([s]) },
@@ -832,7 +841,7 @@ function Card({ s }) {
     <div class="flex items-center gap-2.5"><${Dot} s=${s} />
       <button type="button" class="min-w-0 flex-1 truncate text-left font-semibold">${nameOf(s)}</button>
       <span class="text-xs text-dim">${ago(s.at)}</span><${Tick} s=${s} /></div>
-    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${s.account ? ` (${s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} in its queue` : ''}</div>
+    <div class="-mt-2 truncate pl-4.5 text-xs text-dim">${s.folder}${whose(s) ? ` (${providerOf(s)?.name || s.account})` : ''}, ${statusText(s).toLowerCase()}${s.tasks?.length ? `, ${s.tasks.length} in its queue` : ''}</div>
     ${s.asks?.length || s.waiting ? html`<${Asks} s=${s} small />` : html`<p class="line-clamp-4 min-h-10 text-sm whitespace-pre-line text-dim [overflow-wrap:anywhere]">${waiting ? `You: ${plainText(waiting.text)}` : glance(s) || 'Nothing said yet'}</p>`}
     <div class="mt-auto space-y-2">${!s.waiting && html`<${Reply} key=${keyOf(s)} s=${s} />`}
       <div class="-mx-1.5 flex items-center" onClick=${e => e.stopPropagation()}><${Settings} list=${[s]} up />
@@ -1235,7 +1244,7 @@ function Chat({ s }) {
     <header class="flex items-center gap-3 border-b border-line px-3 py-2.5 md:px-5">
       <button type="button" class="icon md:hidden" aria-label="All chats" onClick=${() => set({ session: null })}><${Icon} name="back" c="size-5" /></button>
       <div class="min-w-0 flex-1"><div class="flex items-center gap-1"><h1 class="truncate font-semibold">${nameOf(s)}</h1><button type="button" class="icon -my-1 size-7!" title="Rename" aria-label="Rename" onClick=${() => rename(s)}><${Icon} name="pencil" c="size-3.5" /></button></div>
-        <p class="flex items-center gap-1.5 truncate text-xs text-dim"><${Dot} s=${s} />${statusText(s)}, ${s.place}${s.account ? `, account ${s.account}` : ''}</p></div>
+        <p class="flex items-center gap-1.5 truncate text-xs text-dim"><${Dot} s=${s} />${statusText(s)}, ${s.place}${whose(s) ? `, ${whose(s)}` : ''}</p></div>
       ${used > 0 && html`<span class="hidden text-xs text-dim sm:block" title="How much Claude reads with every answer. /compact makes it shorter.">${amount(used)} tokens</span>`}
       ${s.group !== 'outside' && html`<button type="button" aria-pressed=${String(changes)} class=${cx('btn btn-sm', changes && 'btn-main')} onClick=${() => setChanges(!changes)}>Changes</button>`}
       ${shut(s) && html`<button type="button" class="btn btn-sm" onClick=${() => reopen([s], !!s.unfinished)}>${s.unfinished ? 'Continue' : 'Reopen'}</button>`}
@@ -1339,25 +1348,38 @@ function Folders({ chosen, choose }) {
       ${all && !found.length && html`<li class="p-3 text-sm text-dim">No folder has that in its name. You can also type a whole path.</li>`}</ul></div>`;
 }
 
+/** Saves the key for a provider. In the dialog above the one for the new session. */
+const providerKey = (p, saved, then) => set({ over: { title: saved ? `Use your saved key for ${p.name}?` : `Your key for ${p.name}`, button: saved ? 'Use it' : 'Save',
+  about: `${saved ? `You have a key called ${p.key}.` : `It is encrypted on ${state.host || 'this computer'} as ${p.key}.`} Sessions with ${p.name} send your code and the conversation to ${p.name}, and are paid with this key.`,
+  fields: saved ? [] : [{ id: 'value', label: 'API key', secret: true }],
+  run: async f => { const ok = await run({ do: 'provider-key', provider: p.id, value: f.value || '' }); if (ok) then(); return ok; } } });
+
 function NewSession({ end }) {
   const [folder, setFolder] = useState(null);
   const [text, setText] = useState('');
   const [last, setLast] = useState(false);
-  const [use, setUse] = useState({ mode: '', model: '', effort: '' });
+  const [use, setUse] = useState({ mode: '', model: '', effort: '', provider: '' });
+  const [keys, setKeys] = useState({});
+  useEffect(() => { read('providers').then(setKeys, () => {}); }, []);
+  // A model belongs to whoever answers.
+  const answers = provider => setUse({ ...use, provider, model: '' });
+  const choose = p => !p || keys[p.id] === 'ready' ? answers(p?.id || '') : providerKey(p, keys[p.id] === 'ask', () => { setKeys({ ...keys, [p.id]: 'ready' }); answers(p.id); });
   const [busyNow, setBusy] = useState(false);
   const go = async () => {
     if (!folder || busyNow || !ready()) return;
     setBusy(true);
     expect();
-    const ok = await run({ do: 'new', folder: folder.path, last, message: text, ...use });
+    const ok = await run({ do: 'new', folder: folder.path, last, message: text, ...use, provider: last ? '' : use.provider });
     setBusy(false);
     if (ok) end(); else expected = null;
   };
   return html`<div class="space-y-4 p-6"><h2 class="text-lg font-semibold">New session</h2>
     <${Folders} chosen=${folder} choose=${setFolder} />
-    ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink" data-files=""><div class="px-2 pt-1 pb-2"><${Box} files focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder="What should Claude do? (optional)" /></div>
+    ${folder && !last && providers().length > 0 && html`<div class="flex flex-wrap items-center gap-2 text-sm" role="group" aria-label="Who answers"><span class="text-dim">Answered by</span>
+      ${[null, ...providers()].map(p => { const on = use.provider === (p?.id || ''); return html`<button type="button" aria-pressed=${String(on)} class=${cx('btn btn-sm', on && 'btn-main')} onClick=${() => choose(p)}>${p?.name || 'Claude'}</button>`; })}</div>`}
+    ${folder && html`<div class="rounded-2xl border border-line p-2 focus-within:border-ink" data-files=""><div class="px-2 pt-1 pb-2"><${Box} files focus rows=${3} value=${text} onInput=${setText} onSend=${go} placeholder=${`What should ${providerOf(use)?.name || 'Claude'} do? (optional)`} /></div>
       <div class="flex"><${Settings} list=${[use]} up use=${(f, v) => setUse({ ...use, [f]: v })} /><span class="flex-1" /><${Mic} value=${text} onInput=${setText} /><${Clip} value=${text} onInput=${setText} /></div></div>
-      <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="size-4 accent-ink" checked=${last} onChange=${e => setLast(e.target.checked)} />Go on with the last conversation in this folder</label>`}
+      <label class="flex items-center gap-2 text-sm"><input type="checkbox" class="size-4 accent-ink" checked=${last} onChange=${e => { setLast(e.target.checked); answers(''); }} />Go on with the last conversation in this folder</label>`}
     <div class="flex justify-end gap-2"><button type="button" class="btn" onClick=${end}>Cancel</button><button type="button" class="btn btn-main" disabled=${!folder || busyNow} onClick=${go}>${busyNow ? 'Starting...' : 'Start'}</button></div></div>`;
 }
 const newSession = () => set({ dialog: { body: NewSession }, palette: false });

@@ -5,7 +5,7 @@ use crate::{
     asks::{self, Reply},
     bulk, chat,
     closed::{self, Closed},
-    deputy, flags, groups, install, keep, keys, limits, names, notes, paths, record,
+    deputy, flags, groups, install, keep, keys, limits, names, notes, paths, providers, record,
     record::Record,
     repos::{self, tidy, Repo},
     tasks, terminal, update,
@@ -134,6 +134,13 @@ pub enum Job {
         effort: Option<String>,
         mode: Option<String>,
         message: Option<String>,
+        /// Who answers instead of Claude. The last conversation stays with whoever it has.
+        provider: Option<String>,
+    },
+    /// The key for a provider. Without a value the saved one may be used.
+    ProviderKey {
+        provider: String,
+        value: String,
     },
     Rename {
         tab: String,
@@ -349,14 +356,14 @@ impl Job {
                 }
                 Ok(bulk::open_tabs(found, carry_on))
             }
-            Job::New { folder, last, model, effort, mode: to, message } => {
+            Job::New { folder, last, model, effort, mode: to, message, provider } => {
                 let repo = Repo { path: tidy(&folder), used: 0 };
                 if !repo.path.is_absolute() || !repo.path.is_dir() {
                     return Err(format!("there is no folder {folder}"));
                 }
                 let record = match last {
                     true => repos::last_session(&repo)?,
-                    false => repos::new_session(&repo).map_err(|e| e.to_string())?,
+                    false => repos::new_session(&repo, given(provider).as_deref())?,
                 };
                 // A session that is opened begins with what is queued for it.
                 let first = Command {
@@ -371,6 +378,7 @@ impl Job {
                 }
                 Ok(bulk::open_tabs(vec![record], false))
             }
+            Job::ProviderKey { provider, value } => providers::give_key(&provider, &value),
             Job::Rename { tab, name } => names::rename(&tab, &name),
             Job::Forget { tab } => {
                 let cut = record::cut();

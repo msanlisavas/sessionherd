@@ -43,6 +43,9 @@ fn main() {
     let dir = PathBuf::from(env::var("FAKE_DIR").unwrap());
     log(&dir, &format!("args {}", json!(args)));
     log(&dir, &format!("key {}", env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "none".into())));
+    for name in ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"] {
+        log(&dir, &format!("{name} {}", env::var(name).unwrap_or_else(|_| "none".into())));
+    }
     log(&dir, &format!("config {}", env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| "default".into())));
     if env::var_os("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG").is_some() {
         log(&dir, "no account dialog");
